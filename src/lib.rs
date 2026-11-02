@@ -361,15 +361,24 @@ fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     for line in lines {
         let line_height = line.bbox.height().max(1);
-        let joins = blocks.last().is_some_and(|block| {
+        // Search every open block, not just the most recent one: two-column
+        // pages interleave lines by y-coordinate, and a last-only match
+        // fragments both columns into one-line blocks.
+        let mut best: Option<(usize, Coord)> = None;
+        for (index, block) in blocks.iter().enumerate() {
             let last = block.lines.last().expect("a block is never empty");
             let gap = last.bbox.bottom - line.bbox.top;
-            let overlap = horizontal_overlap(last.bbox, line.bbox);
-            gap <= line_height * 2 && overlap > 0
-        });
+            if gap > line_height * 2 || horizontal_overlap(last.bbox, line.bbox) <= 0 {
+                continue;
+            }
+            let score = gap.abs();
+            if best.is_none_or(|(_, best_score)| score < best_score) {
+                best = Some((index, score));
+            }
+        }
 
-        if joins {
-            let block = blocks.last_mut().expect("checked above");
+        if let Some((index, _)) = best {
+            let block = &mut blocks[index];
             block.bbox = block.bbox.union(line.bbox);
             block.lines.push(line);
         } else {
