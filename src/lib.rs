@@ -4,6 +4,8 @@
 //! with y pointing up.  The viewport adapter is the only place that flips y or
 //! converts to device pixels.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 /// One micro-point.  The IR uses integers so a dump is reproducible across
@@ -145,6 +147,9 @@ pub struct GlyphFlags {
     pub unicode_map_error: bool,
     /// The glyph is painted with render mode 3 (invisible).
     pub invisible: bool,
+    /// The text comes from an `/ActualText` replacement rather than a painted
+    /// glyph.  Duplicate-origin collapsing must leave these alone.
+    pub actual_text: bool,
 }
 
 /// One glyph in PDF user space.
@@ -228,10 +233,41 @@ impl LayoutPage {
             return;
         }
 
+        self.glyphs = dedupe_overlapping(std::mem::take(&mut self.glyphs));
+
         let runs = build_runs(&self.glyphs);
         let lines = build_lines(runs, &self.glyphs);
         self.blocks = build_blocks(lines);
     }
+}
+
+/// Collapse text drawn twice at almost the same place, such as a shadow pass
+/// or an accessibility duplicate.  pdfium's text page keeps the first
+/// occurrence.  `/ActualText` synthetics and whitespace are exempt.
+fn dedupe_overlapping(glyphs: Vec<Glyph>) -> Vec<Glyph> {
+    const TOLERANCE: Coord = 700_000;
+    let mut kept = Vec::with_capacity(glyphs.len());
+    let mut seen: HashMap<(String, Coord, String), Vec<(Coord, Coord)>> = HashMap::new();
+    for glyph in glyphs {
+        if glyph.flags.actual_text || glyph.text.trim().is_empty() {
+            kept.push(glyph);
+            continue;
+        }
+        let key = (glyph.font.clone(), glyph.font_size, glyph.text.clone());
+        let duplicate = seen.get(&key).is_some_and(|origins| {
+            origins.iter().any(|(x, y)| {
+                (x - glyph.origin.x).abs() <= TOLERANCE && (y - glyph.origin.y).abs() <= TOLERANCE
+            })
+        });
+        if duplicate {
+            continue;
+        }
+        seen.entry(key)
+            .or_default()
+            .push((glyph.origin.x, glyph.origin.y));
+        kept.push(glyph);
+    }
+    kept
 }
 
 fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
