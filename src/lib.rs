@@ -214,6 +214,194 @@ impl LayoutPage {
             blocks: Vec::new(),
         }
     }
+
+    /// Groups glyphs into runs, lines and blocks.
+    ///
+    /// This is the first, deliberately simple pass: a run is a sequence of
+    /// glyphs of one font/size/direction whose origins follow their advances;
+    /// a line shares a baseline; a block is a vertically adjacent group of
+    /// lines with horizontal overlap.  Column analysis and reading-order
+    /// repair are later slices, but the shape of the tree is fixed here.
+    pub fn group(&mut self) {
+        self.blocks.clear();
+        if self.glyphs.is_empty() {
+            return;
+        }
+
+        let runs = build_runs(&self.glyphs);
+        let lines = build_lines(runs, &self.glyphs);
+        self.blocks = build_blocks(lines);
+    }
+}
+
+fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
+    let mut runs: Vec<TextRun> = Vec::new();
+    for (index, glyph) in glyphs.iter().enumerate() {
+        if let Some(run) = runs.last_mut() {
+            let same_style = run.font == glyph.font
+                && run.font_size == glyph.font_size
+                && run.vertical == glyph.vertical
+                && run.dir == glyph.dir;
+            if same_style && !run.vertical {
+                if let Some(last) = run.glyphs.last().and_then(|index| glyphs.get(*index)) {
+                    let on_baseline = (glyph.origin.y - last.origin.y).abs()
+                        <= ((run.font_size as f64) * 0.2).abs() as Coord;
+                    let gap = glyph.origin.x - (last.origin.x + last.advance.x);
+                    let threshold = ((run.font_size as f64) * 0.15).abs() as Coord;
+                    if on_baseline
+                        && gap > threshold
+                        && !glyph.text.starts_with(' ')
+                        && !run.text.ends_with(' ')
+                    {
+                        // A TJ gap is not a PDF glyph, but it is a word break
+                        // in the text layer.  Keep it in the run text; the
+                        // glyph indices still point only at real glyphs.
+                        run.text.push(' ');
+                    }
+                }
+            }
+        }
+
+        let continues = runs.last().is_some_and(|run| {
+            run.font == glyph.font
+                && run.font_size == glyph.font_size
+                && run.vertical == glyph.vertical
+                && run.dir == glyph.dir
+                && follows_advance(run, glyph)
+        });
+
+        if continues {
+            let run = runs.last_mut().expect("checked above");
+            if !run.vertical {
+                if let Some(last) = run.glyphs.last().and_then(|index| glyphs.get(*index)) {
+                    let gap = glyph.origin.x - (last.origin.x + last.advance.x);
+                    let threshold = ((run.font_size as f64) * 0.15).abs() as Coord;
+                    if gap > threshold && !glyph.text.starts_with(' ') && !run.text.ends_with(' ') {
+                        // A TJ gap is not a PDF glyph, but it is a word break in
+                        // the text layer.  Keep it in the run text; the glyph
+                        // indices still point only at real glyphs.
+                        run.text.push(' ');
+                    }
+                }
+            }
+            run.text.push_str(&glyph.text);
+            run.advance.x += glyph.advance.x;
+            run.advance.y += glyph.advance.y;
+            run.glyphs.push(index);
+        } else {
+            runs.push(TextRun {
+                text: glyph.text.clone(),
+                font: glyph.font.clone(),
+                font_size: glyph.font_size,
+                origin: glyph.origin,
+                advance: glyph.advance,
+                dir: glyph.dir,
+                vertical: glyph.vertical,
+                glyphs: vec![index],
+            });
+        }
+    }
+    runs
+}
+
+fn follows_advance(run: &TextRun, glyph: &Glyph) -> bool {
+    let tolerance = ((run.font_size as f64) * 0.2).abs().max(1_000.0) as Coord;
+    let expected_x = run.origin.x + run.advance.x;
+    let expected_y = run.origin.y + run.advance.y;
+    (glyph.origin.x - expected_x).abs() <= tolerance
+        && (glyph.origin.y - expected_y).abs() <= tolerance
+}
+
+fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    for run in runs {
+        let baseline = if run.vertical {
+            run.origin.x
+        } else {
+            run.origin.y
+        };
+        let tolerance = ((run.font_size as f64) * 0.25).abs().max(1_000.0) as Coord;
+        let bbox = run_bbox(&run, glyphs);
+        if let Some(line) = lines.iter_mut().find(|line| {
+            let line_vertical = line.runs.first().is_some_and(|first| first.vertical);
+            line_vertical == run.vertical && (line.baseline - baseline).abs() <= tolerance
+        }) {
+            line.bbox = line.bbox.union(bbox);
+            line.runs.push(run);
+        } else {
+            lines.push(Line {
+                baseline,
+                bbox,
+                runs: vec![run],
+            });
+        }
+    }
+
+    for line in &mut lines {
+        let rtl = line.runs.iter().all(|run| run.dir == TextDirection::Rtl);
+        line.runs.sort_by(|a, b| {
+            if rtl {
+                b.origin.x.cmp(&a.origin.x)
+            } else {
+                a.origin.x.cmp(&b.origin.x)
+            }
+        });
+    }
+
+    lines.sort_by(|a, b| {
+        b.bbox
+            .top
+            .cmp(&a.bbox.top)
+            .then(a.bbox.left.cmp(&b.bbox.left))
+    });
+    lines
+}
+
+fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    for line in lines {
+        let line_height = line.bbox.height().max(1);
+        let joins = blocks.last().is_some_and(|block| {
+            let last = block.lines.last().expect("a block is never empty");
+            let gap = last.bbox.bottom - line.bbox.top;
+            let overlap = horizontal_overlap(last.bbox, line.bbox);
+            gap <= line_height * 2 && overlap > 0
+        });
+
+        if joins {
+            let block = blocks.last_mut().expect("checked above");
+            block.bbox = block.bbox.union(line.bbox);
+            block.lines.push(line);
+        } else {
+            let reading_order = blocks.len() as u32;
+            blocks.push(Block {
+                reading_order,
+                bbox: line.bbox,
+                lines: vec![line],
+            });
+        }
+    }
+    blocks
+}
+
+fn run_bbox(run: &TextRun, glyphs: &[Glyph]) -> Rect {
+    let mut bbox = Rect::ZERO;
+    let mut first = true;
+    for index in &run.glyphs {
+        if let Some(glyph) = glyphs.get(*index) {
+            bbox = if first {
+                first = false;
+                glyph.bbox_tight
+            } else {
+                bbox.union(glyph.bbox_tight)
+            };
+        }
+    }
+    bbox
+}
+
+fn horizontal_overlap(a: Rect, b: Rect) -> Coord {
+    a.right.min(b.right) - a.left.max(b.left)
 }
 
 #[cfg(test)]
@@ -232,6 +420,61 @@ mod tests {
         let a = Rect::new(0, 0, 10, 10);
         let b = Rect::new(5, -5, 20, 5);
         assert_eq!(a.union(b), Rect::new(0, -5, 20, 10));
+    }
+
+    fn glyph(text: &str, x: i64, y: i64) -> Glyph {
+        let advance = 7 * MICRO_POINTS_PER_POINT;
+        Glyph {
+            text: text.to_string(),
+            gid: 0,
+            font: "F1".to_string(),
+            font_size: 12 * MICRO_POINTS_PER_POINT,
+            origin: Point::new(x, y),
+            advance: Point::new(advance, 0),
+            trm: [
+                12 * MICRO_POINTS_PER_POINT,
+                0,
+                0,
+                12 * MICRO_POINTS_PER_POINT,
+                x,
+                y,
+            ],
+            bbox_tight: Rect::new(
+                x,
+                y - 2 * MICRO_POINTS_PER_POINT,
+                x + advance,
+                y + 8 * MICRO_POINTS_PER_POINT,
+            ),
+            bbox_loose: Rect::new(
+                x,
+                y - 2 * MICRO_POINTS_PER_POINT,
+                x + advance,
+                y + 9 * MICRO_POINTS_PER_POINT,
+            ),
+            render_mode: 0,
+            dir: TextDirection::Ltr,
+            vertical: false,
+            flags: GlyphFlags::default(),
+        }
+    }
+
+    #[test]
+    fn groups_glyphs_into_runs_lines_and_blocks() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph("A", 100 * m, 200 * m),
+            glyph("B", 107 * m, 200 * m),
+            glyph("C", 100 * m, 186 * m),
+            glyph("D", 107 * m, 186 * m),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].reading_order, 0);
+        assert_eq!(page.blocks[0].lines.len(), 2);
+        assert_eq!(page.blocks[0].lines[0].runs[0].text, "AB");
+        assert_eq!(page.blocks[0].lines[1].runs[0].text, "CD");
     }
 
     #[test]
