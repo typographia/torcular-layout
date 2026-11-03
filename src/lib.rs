@@ -356,7 +356,9 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         } else {
             run.origin.y
         };
-        let tolerance = ((run.font_size as f64) * 0.25).abs().max(1_000.0) as Coord;
+        // A slightly wider baseline band keeps digits or small glyphs that
+        // sit a fraction of a point above/below the visual line together.
+        let tolerance = ((run.font_size as f64) * 0.30).abs().max(1_000.0) as Coord;
         let bbox = run_bbox(&run, glyphs);
         if let Some(line) = lines.iter_mut().find(|line| {
             let line_vertical = line.runs.first().is_some_and(|first| first.vertical);
@@ -375,8 +377,11 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
 
     for line in &mut lines {
         let rtl = line.runs.iter().all(|run| run.dir == TextDirection::Rtl);
+        let vertical = line.runs.first().is_some_and(|run| run.vertical);
         line.runs.sort_by(|a, b| {
-            if rtl {
+            if vertical {
+                b.origin.y.cmp(&a.origin.y)
+            } else if rtl {
                 b.origin.x.cmp(&a.origin.x)
             } else {
                 a.origin.x.cmp(&b.origin.x)
@@ -501,6 +506,37 @@ mod tests {
             vertical: false,
             flags: GlyphFlags::default(),
         }
+    }
+
+    fn vertical_glyph(text: &str, x: i64, y: i64) -> Glyph {
+        let advance = 7 * MICRO_POINTS_PER_POINT;
+        let mut glyph = glyph(text, x, y);
+        glyph.advance = Point::new(0, -advance);
+        glyph.vertical = true;
+        glyph.bbox_tight = Rect::new(
+            x - 2 * MICRO_POINTS_PER_POINT,
+            y - advance,
+            x + 8 * MICRO_POINTS_PER_POINT,
+            y,
+        );
+        glyph.bbox_loose = glyph.bbox_tight;
+        glyph
+    }
+
+    #[test]
+    fn vertical_runs_are_ordered_top_to_bottom() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            vertical_glyph("H", 100 * m, 200 * m),
+            vertical_glyph("e", 100 * m, 193 * m),
+            vertical_glyph("l", 100 * m, 186 * m),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].lines.len(), 1);
+        assert_eq!(page.blocks[0].lines[0].runs[0].text, "Hel");
     }
 
     #[test]
