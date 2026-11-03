@@ -358,7 +358,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         };
         // A slightly wider baseline band keeps digits or small glyphs that
         // sit a fraction of a point above/below the visual line together.
-        let tolerance = ((run.font_size as f64) * 0.30).abs().max(1_000.0) as Coord;
+        let tolerance = ((run.font_size as f64) * 0.32).abs().max(1_000.0) as Coord;
         let bbox = run_bbox(&run, glyphs);
         if let Some(line) = lines.iter_mut().find(|line| {
             let line_vertical = line.runs.first().is_some_and(|first| first.vertical);
