@@ -181,13 +181,20 @@ pub struct TextRun {
     pub advance: Point,
     pub dir: TextDirection,
     pub vertical: bool,
+    /// Text-axis angle in degrees: 0 = left-to-right, 90 = bottom-to-top,
+    /// 180 = right-to-left, 270 = top-to-bottom.  Vertical writing mode is
+    /// normalised to 90 so a vertical line has one consistent axis.
+    pub orientation: i32,
     pub glyphs: Vec<usize>,
 }
 
 /// A line of text sharing one baseline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
+    /// Projection of the line origin on the normal to its writing axis.
+    /// For 0° text this is y; for 90° text it is x.
     pub baseline: Coord,
+    pub orientation: i32,
     pub bbox: Rect,
     pub runs: Vec<TextRun>,
 }
@@ -273,11 +280,14 @@ fn dedupe_overlapping(glyphs: Vec<Glyph>) -> Vec<Glyph> {
 fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = Vec::new();
     for (index, glyph) in glyphs.iter().enumerate() {
+        let axis = glyph_axis(glyph);
+        let orientation = axis_orientation(axis);
         if let Some(run) = runs.last_mut() {
             let same_style = run.font == glyph.font
                 && run.font_size == glyph.font_size
                 && run.vertical == glyph.vertical
-                && run.dir == glyph.dir;
+                && run.dir == glyph.dir
+                && run.orientation == orientation;
             if same_style && !run.vertical {
                 if let Some(last) = run.glyphs.last().and_then(|index| glyphs.get(*index)) {
                     let on_baseline = (glyph.origin.y - last.origin.y).abs()
@@ -303,6 +313,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 && run.font_size == glyph.font_size
                 && run.vertical == glyph.vertical
                 && run.dir == glyph.dir
+                && run.orientation == orientation
                 && follows_advance(run, glyph)
         });
 
@@ -333,6 +344,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 advance: glyph.advance,
                 dir: glyph.dir,
                 vertical: glyph.vertical,
+                orientation,
                 glyphs: vec![index],
             });
         }
@@ -348,27 +360,64 @@ fn follows_advance(run: &TextRun, glyph: &Glyph) -> bool {
         && (glyph.origin.y - expected_y).abs() <= tolerance
 }
 
+fn glyph_axis(glyph: &Glyph) -> (f64, f64) {
+    if glyph.vertical {
+        return (0.0, -1.0);
+    }
+    let a = glyph.trm[0] as f64;
+    let b = glyph.trm[1] as f64;
+    let length = a.hypot(b);
+    if length <= f64::EPSILON {
+        (1.0, 0.0)
+    } else {
+        (a / length, b / length)
+    }
+}
+
+fn run_axis(run: &TextRun) -> (f64, f64) {
+    if run.vertical {
+        return (0.0, -1.0);
+    }
+    let radians = (run.orientation as f64).to_radians();
+    (radians.cos(), radians.sin())
+}
+
+fn axis_orientation(axis: (f64, f64)) -> i32 {
+    let degrees = axis.1.atan2(axis.0).to_degrees().round();
+    if degrees == -180.0 {
+        180
+    } else {
+        degrees as i32
+    }
+}
+
+fn axis_baseline(origin: Point, axis: (f64, f64)) -> Coord {
+    // Normal is (-dy, dx); project the origin on it.
+    ((-axis.1 * origin.x as f64) + (axis.0 * origin.y as f64)).round() as Coord
+}
+
+fn axis_projection(origin: Point, axis: (f64, f64)) -> i64 {
+    ((axis.0 * origin.x as f64) + (axis.1 * origin.y as f64)).round() as i64
+}
+
 fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     for run in runs {
-        let baseline = if run.vertical {
-            run.origin.x
-        } else {
-            run.origin.y
-        };
+        let axis = run_axis(&run);
+        let baseline = axis_baseline(run.origin, axis);
         // A slightly wider baseline band keeps digits or small glyphs that
         // sit a fraction of a point above/below the visual line together.
         let tolerance = ((run.font_size as f64) * 0.32).abs().max(1_000.0) as Coord;
         let bbox = run_bbox(&run, glyphs);
         if let Some(line) = lines.iter_mut().find(|line| {
-            let line_vertical = line.runs.first().is_some_and(|first| first.vertical);
-            line_vertical == run.vertical && (line.baseline - baseline).abs() <= tolerance
+            line.orientation == run.orientation && (line.baseline - baseline).abs() <= tolerance
         }) {
             line.bbox = line.bbox.union(bbox);
             line.runs.push(run);
         } else {
             lines.push(Line {
                 baseline,
+                orientation: run.orientation,
                 bbox,
                 runs: vec![run],
             });
@@ -376,15 +425,16 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     }
 
     for line in &mut lines {
-        let rtl = line.runs.iter().all(|run| run.dir == TextDirection::Rtl);
-        let vertical = line.runs.first().is_some_and(|run| run.vertical);
+        let axis = line.runs.first().map(run_axis).unwrap_or((1.0, 0.0));
+        let rtl =
+            line.runs.iter().all(|run| run.dir == TextDirection::Rtl) && line.orientation == 0;
         line.runs.sort_by(|a, b| {
-            if vertical {
-                b.origin.y.cmp(&a.origin.y)
-            } else if rtl {
-                b.origin.x.cmp(&a.origin.x)
+            let a_projection = axis_projection(a.origin, axis);
+            let b_projection = axis_projection(b.origin, axis);
+            if rtl {
+                b_projection.cmp(&a_projection)
             } else {
-                a.origin.x.cmp(&b.origin.x)
+                a_projection.cmp(&b_projection)
             }
         });
     }
@@ -521,6 +571,41 @@ mod tests {
         );
         glyph.bbox_loose = glyph.bbox_tight;
         glyph
+    }
+
+    fn rotated_glyph(text: &str, x: i64, y: i64, orientation: (i64, i64)) -> Glyph {
+        let mut glyph = glyph(text, x, y);
+        let (a, b) = orientation;
+        glyph.trm = [
+            a * MICRO_POINTS_PER_POINT,
+            b * MICRO_POINTS_PER_POINT,
+            -b * MICRO_POINTS_PER_POINT,
+            a * MICRO_POINTS_PER_POINT,
+            x,
+            y,
+        ];
+        glyph.advance = Point::new(
+            a * 7 * MICRO_POINTS_PER_POINT,
+            b * 7 * MICRO_POINTS_PER_POINT,
+        );
+        glyph
+    }
+
+    #[test]
+    fn rotated_text_keeps_its_own_axis_and_line() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            rotated_glyph("A", 100 * m, 100 * m, (0, 1)),
+            rotated_glyph("B", 100 * m, 107 * m, (0, 1)),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].lines.len(), 1);
+        let line = &page.blocks[0].lines[0];
+        assert_eq!(line.orientation, 90);
+        assert_eq!(line.runs[0].text, "AB");
     }
 
     #[test]
