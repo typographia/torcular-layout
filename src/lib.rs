@@ -409,6 +409,23 @@ fn axis_projection(origin: Point, axis: (f64, f64)) -> i64 {
     ((axis.0 * origin.x as f64) + (axis.1 * origin.y as f64)).round() as i64
 }
 
+/// Order a run by its first painted glyph, not by leading whitespace.
+///
+/// When two copies of a line overlap, run construction can give one copy a
+/// leading space whose origin belongs to the other copy.  Using that space as
+/// the sort key reorders the words; whitespace is not painted, so it must not
+/// decide visual order.
+fn run_visual_projection(run: &TextRun, axis: (f64, f64), glyphs: &[Glyph]) -> i64 {
+    run.glyphs
+        .iter()
+        .filter_map(|index| glyphs.get(*index))
+        .find(|glyph| !glyph.text.trim().is_empty())
+        .map_or_else(
+            || axis_projection(run.origin, axis),
+            |glyph| axis_projection(glyph.origin, axis),
+        )
+}
+
 fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     for run in runs {
@@ -440,8 +457,8 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         let rtl =
             line.runs.iter().all(|run| run.dir == TextDirection::Rtl) && line.orientation == 0;
         line.runs.sort_by(|a, b| {
-            let a_projection = axis_projection(a.origin, axis);
-            let b_projection = axis_projection(b.origin, axis);
+            let a_projection = run_visual_projection(a, axis, glyphs);
+            let b_projection = run_visual_projection(b, axis, glyphs);
             if rtl {
                 b_projection.cmp(&a_projection)
             } else {
@@ -774,6 +791,39 @@ mod tests {
 
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn run_order_ignores_leading_whitespace() {
+        let m = MICRO_POINTS_PER_POINT;
+        let glyphs = vec![
+            glyph_at_size(" ", 100 * m, 200 * m, 12),
+            glyph_at_size("A", 150 * m, 200 * m, 12),
+            glyph_at_size("B", 130 * m, 200 * m, 12),
+        ];
+        let run = TextRun {
+            text: " A".to_string(),
+            font: "F1".to_string(),
+            font_size: 12 * m,
+            origin: Point::new(100 * m, 200 * m),
+            advance: Point::new(57 * m, 0),
+            dir: TextDirection::Ltr,
+            vertical: false,
+            orientation: 0,
+            glyphs: vec![0, 1],
+        };
+        let other = TextRun {
+            text: "B".to_string(),
+            origin: Point::new(130 * m, 200 * m),
+            advance: Point::new(7 * m, 0),
+            glyphs: vec![2],
+            ..run.clone()
+        };
+
+        assert!(
+            run_visual_projection(&run, (1.0, 0.0), &glyphs)
+                > run_visual_projection(&other, (1.0, 0.0), &glyphs)
+        );
     }
 
     #[test]
