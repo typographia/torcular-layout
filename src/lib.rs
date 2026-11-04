@@ -150,6 +150,10 @@ pub struct GlyphFlags {
     /// The text comes from an `/ActualText` replacement rather than a painted
     /// glyph.  Duplicate-origin collapsing must leave these alone.
     pub actual_text: bool,
+    /// This glyph is a paint duplicate of an earlier glyph at the same origin.
+    /// It remains in the semantic text stream but is excluded from the T1
+    /// geometry comparison.
+    pub paint_duplicate: bool,
 }
 
 /// One glyph in PDF user space.
@@ -255,7 +259,7 @@ fn dedupe_overlapping(glyphs: Vec<Glyph>) -> Vec<Glyph> {
     const TOLERANCE: Coord = 700_000;
     let mut kept = Vec::with_capacity(glyphs.len());
     let mut seen: HashMap<(String, Coord, String), Vec<(Coord, Coord)>> = HashMap::new();
-    for glyph in glyphs {
+    for mut glyph in glyphs {
         if glyph.flags.actual_text || glyph.text.trim().is_empty() {
             kept.push(glyph);
             continue;
@@ -267,6 +271,11 @@ fn dedupe_overlapping(glyphs: Vec<Glyph>) -> Vec<Glyph> {
             })
         });
         if duplicate {
+            // Keep the glyph for text extraction; only paint geometry is
+            // collapsed.  Dropping it here corrupts overlapping words such as
+            // "Spring"/"Summer" that share a starting letter.
+            glyph.flags.paint_duplicate = true;
+            kept.push(glyph);
             continue;
         }
         seen.entry(key)
