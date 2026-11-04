@@ -433,6 +433,8 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         }
     }
 
+    merge_superscript_lines(&mut lines, glyphs);
+
     for line in &mut lines {
         let axis = line.runs.first().map(run_axis).unwrap_or((1.0, 0.0));
         let rtl =
@@ -491,6 +493,86 @@ fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
         }
     }
     blocks
+}
+
+fn line_font_size(line: &Line) -> Coord {
+    line.runs
+        .iter()
+        .map(|run| run.font_size.abs())
+        .max()
+        .unwrap_or(0)
+}
+
+fn horizontal_gap(a: Rect, b: Rect) -> Coord {
+    if a.right < b.left {
+        b.left - a.right
+    } else if b.right < a.left {
+        a.left - b.right
+    } else {
+        0
+    }
+}
+
+/// Attach short runs set in a much smaller face to the surrounding text line.
+///
+/// Superscripts such as a registered-trademark mark or a footnote number are
+/// raised above the normal baseline, so plain baseline matching gives them a
+/// line of their own.  They are still part of the neighbouring line when they
+/// are close to one of its runs and only a few characters long.
+fn merge_superscript_lines(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
+    let mut index = 0;
+    while index < lines.len() {
+        let small = &lines[index];
+        let small_size = line_font_size(small);
+        let small_chars: usize = small.runs.iter().map(|run| run.text.chars().count()).sum();
+        if small.orientation != 0 || small_size == 0 || small_chars == 0 || small_chars > 3 {
+            index += 1;
+            continue;
+        }
+
+        let small_bbox = small.bbox;
+        let small_baseline = small.baseline;
+        let mut best: Option<(usize, Coord)> = None;
+        for (candidate_index, base) in lines.iter().enumerate() {
+            if candidate_index == index || base.orientation != 0 {
+                continue;
+            }
+            let base_size = line_font_size(base);
+            if base_size * 3 <= small_size * 4 {
+                continue;
+            }
+            let distance = (base.baseline - small_baseline).abs();
+            if distance > (base_size / 2).min(8 * 1_000_000) {
+                continue;
+            }
+            let gap = base
+                .runs
+                .iter()
+                .map(|run| horizontal_gap(small_bbox, run_bbox(run, glyphs)))
+                .min()
+                .unwrap_or(Coord::MAX);
+            if gap > base_size {
+                continue;
+            }
+            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((candidate_index, distance));
+            }
+        }
+
+        if let Some((candidate_index, _)) = best {
+            let mut small = lines.remove(index);
+            let base_index = if candidate_index > index {
+                candidate_index - 1
+            } else {
+                candidate_index
+            };
+            let base = &mut lines[base_index];
+            base.bbox = base.bbox.union(small.bbox);
+            base.runs.append(&mut small.runs);
+        } else {
+            index += 1;
+        }
+    }
 }
 
 fn run_bbox(run: &TextRun, glyphs: &[Glyph]) -> Rect {
@@ -631,6 +713,67 @@ mod tests {
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].lines.len(), 1);
         assert_eq!(page.blocks[0].lines[0].runs[0].text, "Hel");
+    }
+
+    fn glyph_at_size(text: &str, x: i64, y: i64, size: i64) -> Glyph {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut glyph = glyph(text, x, y);
+        let advance = text.chars().count() as i64 * 7 * m;
+        glyph.font_size = size * m;
+        glyph.advance = Point::new(advance, 0);
+        glyph.trm = [size * m, 0, 0, size * m, x, y];
+        glyph.bbox_tight = Rect::new(x, y - 2 * m, x + advance, y + 8 * m);
+        glyph.bbox_loose = Rect::new(x, y - 2 * m, x + advance, y + 9 * m);
+        glyph
+    }
+
+    #[test]
+    fn raised_superscript_joins_the_surrounding_line() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph_at_size("Adobe", 100 * m, 200 * m, 12),
+            glyph_at_size("®", 135 * m, 205 * m, 6),
+            glyph_at_size(".", 138 * m, 200 * m, 12),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].lines.len(), 1);
+        let text: String = page.blocks[0].lines[0]
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(text, "Adobe®.");
+    }
+
+    #[test]
+    fn equal_size_text_on_the_next_table_row_stays_separate() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph_at_size("2.", 100 * m, 200 * m, 8),
+            glyph_at_size("XXXX", 105 * m, 204 * m, 8),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn distant_small_text_stays_separate() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph_at_size("cell", 100 * m, 200 * m, 8),
+            glyph_at_size("1", 105 * m, 210 * m, 6),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].lines.len(), 2);
     }
 
     #[test]
