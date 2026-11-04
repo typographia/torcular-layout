@@ -161,6 +161,8 @@ pub struct GlyphFlags {
 pub struct Glyph {
     pub text: String,
     pub gid: u32,
+    /// Monotonic id of the `BT`/`ET` text object that emitted this glyph.
+    pub text_object: u32,
     pub font: String,
     pub font_size: Coord,
     pub origin: Point,
@@ -181,6 +183,7 @@ pub struct TextRun {
     pub text: String,
     pub font: String,
     pub font_size: Coord,
+    pub text_object: u32,
     pub origin: Point,
     pub advance: Point,
     pub dir: TextDirection,
@@ -349,6 +352,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 text: glyph.text.clone(),
                 font: glyph.font.clone(),
                 font_size: glyph.font_size,
+                text_object: glyph.text_object,
                 origin: glyph.origin,
                 advance: glyph.advance,
                 dir: glyph.dir,
@@ -433,11 +437,78 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         let baseline = axis_baseline(run.origin, axis);
         // A slightly wider baseline band keeps digits or small glyphs that
         // sit a fraction of a point above/below the visual line together.
-        let tolerance = ((run.font_size as f64) * 0.32).abs().max(1_000.0) as Coord;
         let bbox = run_bbox(&run, glyphs);
-        if let Some(line) = lines.iter_mut().find(|line| {
-            line.orientation == run.orientation && (line.baseline - baseline).abs() <= tolerance
-        }) {
+        let mut same_object_index = None;
+        let mut fallback_index = None;
+        for (index, line) in lines.iter().enumerate() {
+            // Use the smaller face when a large heading sits near small
+            // labels: a 24 pt run must not pull a 10 pt label 7 pt away onto
+            // its baseline merely because its own tolerance is larger.
+            let line_size = line
+                .runs
+                .iter()
+                .map(|line_run| line_run.font_size.abs())
+                .max()
+                .unwrap_or(0);
+            // A display effect can set the same text object at several sizes
+            // and slightly different baselines.  Keep those runs together,
+            // but never use the wider band across text objects: table rows and
+            // unrelated labels also sit a few points apart.
+            let same_object = run.orientation == 0
+                && run.text_object != 0
+                && run.text.chars().count() == 1
+                && line
+                    .runs
+                    .iter()
+                    .any(|line_run| line_run.text_object == run.text_object);
+            let factor = if same_object { 0.6 } else { 0.32 };
+            let tolerance =
+                ((run.font_size.abs().min(line_size) as f64) * factor).max(1_000.0) as Coord;
+            if line.orientation == run.orientation && (line.baseline - baseline).abs() <= tolerance
+            {
+                if run.orientation != 0 {
+                    // Rotated text with the same perpendicular baseline can
+                    // still be far away along the writing axis.  Two separate
+                    // angled labels must not become one line.
+                    let run_projection = axis_projection(run.origin, axis);
+                    let line_low = line
+                        .runs
+                        .iter()
+                        .map(|line_run| axis_projection(line_run.origin, axis))
+                        .min()
+                        .unwrap_or(run_projection);
+                    let line_high = line
+                        .runs
+                        .iter()
+                        .map(|line_run| axis_projection(line_run.origin, axis))
+                        .max()
+                        .unwrap_or(run_projection);
+                    let gap = if run_projection < line_low {
+                        line_low - run_projection
+                    } else if line_high < run_projection {
+                        run_projection - line_high
+                    } else {
+                        0
+                    };
+                    let limit = run
+                        .font_size
+                        .abs()
+                        .max(line_size)
+                        .saturating_mul(4)
+                        .max(60 * 1_000_000);
+                    if gap > limit {
+                        continue;
+                    }
+                }
+                if same_object {
+                    same_object_index = Some(index);
+                    break;
+                }
+                fallback_index.get_or_insert(index);
+            }
+        }
+        if let Some(index) = same_object_index.or(fallback_index) {
+            let line = &mut lines[index];
             line.bbox = line.bbox.union(bbox);
             line.runs.push(run);
         } else {
@@ -635,6 +706,7 @@ mod tests {
         Glyph {
             text: text.to_string(),
             gid: 0,
+            text_object: 1,
             font: "F1".to_string(),
             font_size: 12 * MICRO_POINTS_PER_POINT,
             origin: Point::new(x, y),
@@ -769,10 +841,9 @@ mod tests {
     fn equal_size_text_on_the_next_table_row_stays_separate() {
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
-        page.glyphs = vec![
-            glyph_at_size("2.", 100 * m, 200 * m, 8),
-            glyph_at_size("XXXX", 105 * m, 204 * m, 8),
-        ];
+        let mut second_row = glyph_at_size("XXXX", 105 * m, 204 * m, 8);
+        second_row.text_object = 2;
+        page.glyphs = vec![glyph_at_size("2.", 100 * m, 200 * m, 8), second_row];
         page.group();
 
         assert_eq!(page.blocks.len(), 1);
@@ -805,6 +876,7 @@ mod tests {
             text: " A".to_string(),
             font: "F1".to_string(),
             font_size: 12 * m,
+            text_object: 1,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),
             dir: TextDirection::Ltr,
@@ -824,6 +896,34 @@ mod tests {
             run_visual_projection(&run, (1.0, 0.0), &glyphs)
                 > run_visual_projection(&other, (1.0, 0.0), &glyphs)
         );
+    }
+
+    #[test]
+    fn scaled_single_characters_in_one_text_object_share_a_line() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph_at_size("A", 100 * m, 200 * m, 10),
+            glyph_at_size("A", 130 * m, 205 * m, 14),
+        ];
+        page.group();
+
+        let line_count: usize = page.blocks.iter().map(|block| block.lines.len()).sum();
+        assert_eq!(line_count, 1);
+    }
+
+    #[test]
+    fn rotated_labels_far_apart_stay_on_separate_lines() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            rotated_glyph("A", 100 * m, 100 * m, (0, 1)),
+            rotated_glyph("B", 100 * m, 200 * m, (0, 1)),
+        ];
+        page.group();
+
+        let line_count: usize = page.blocks.iter().map(|block| block.lines.len()).sum();
+        assert_eq!(line_count, 2);
     }
 
     #[test]
