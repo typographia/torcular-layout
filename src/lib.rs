@@ -204,6 +204,10 @@ pub struct Line {
     pub orientation: i32,
     pub bbox: Rect,
     pub runs: Vec<TextRun>,
+    /// Line text in logical order.  RTL visual runs are reordered with the
+    /// Unicode Bidirectional Algorithm; LTR text is left as painted.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// A paragraph-like block in reading order.
@@ -430,6 +434,22 @@ fn run_visual_projection(run: &TextRun, axis: (f64, f64), glyphs: &[Glyph]) -> i
         )
 }
 
+fn logical_line_text(text: &str) -> String {
+    use unicode_bidi::{bidi_class, BidiClass, BidiInfo};
+
+    if !text
+        .chars()
+        .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
+    {
+        return text.to_string();
+    }
+    let bidi = BidiInfo::new(text, None);
+    bidi.paragraphs
+        .iter()
+        .map(|paragraph| bidi.reorder_line(paragraph, paragraph.range.clone()))
+        .collect()
+}
+
 fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     for run in runs {
@@ -517,6 +537,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 orientation: run.orientation,
                 bbox,
                 runs: vec![run],
+                text: String::new(),
             });
         }
     }
@@ -536,6 +557,8 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 a_projection.cmp(&b_projection)
             }
         });
+        let visual: String = line.runs.iter().map(|run| run.text.as_str()).collect();
+        line.text = logical_line_text(&visual);
     }
 
     lines.sort_by(|a, b| {
@@ -613,7 +636,18 @@ fn merge_superscript_lines(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
         let small = &lines[index];
         let small_size = line_font_size(small);
         let small_chars: usize = small.runs.iter().map(|run| run.text.chars().count()).sum();
-        if small.orientation != 0 || small_size == 0 || small_chars == 0 || small_chars > 3 {
+        let small_text = small
+            .runs
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect::<String>();
+        if small.orientation != 0
+            || small_size == 0
+            || small_chars == 0
+            || small_chars > 32
+            || (small_chars > 3 && small.runs.len() > 1)
+            || small_text.chars().any(char::is_whitespace)
+        {
             index += 1;
             continue;
         }
@@ -639,7 +673,7 @@ fn merge_superscript_lines(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
                 .map(|run| horizontal_gap(small_bbox, run_bbox(run, glyphs)))
                 .min()
                 .unwrap_or(Coord::MAX);
-            if gap > base_size {
+            if gap > (base_size / 8).max(500_000) {
                 continue;
             }
             if best.is_none_or(|(_, best_distance)| distance < best_distance) {
@@ -924,6 +958,12 @@ mod tests {
 
         let line_count: usize = page.blocks.iter().map(|block| block.lines.len()).sum();
         assert_eq!(line_count, 2);
+    }
+
+    #[test]
+    fn visual_rtl_text_is_reordered_to_logical_order() {
+        assert_eq!(logical_line_text("םולש"), "שלום");
+        assert_eq!(logical_line_text("abc"), "abc");
     }
 
     #[test]
