@@ -188,6 +188,10 @@ pub struct TextRun {
     pub font: String,
     pub font_size: Coord,
     pub text_object: u32,
+    /// Marked-content id shared by every glyph of the run; structure
+    /// boundaries split runs.  `None` outside marked content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcid: Option<u32>,
     pub origin: Point,
     pub advance: Point,
     pub dir: TextDirection,
@@ -208,6 +212,10 @@ pub struct Line {
     pub orientation: i32,
     pub bbox: Rect,
     pub runs: Vec<TextRun>,
+    /// Marked-content ids of the runs on this line, in run order, deduped.
+    /// Joins against the structure tree for roles and alternative text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcids: Vec<u32>,
     /// Line text in logical order.  RTL visual runs are reordered with the
     /// Unicode Bidirectional Algorithm; LTR text is left as painted.
     #[serde(default)]
@@ -334,6 +342,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 && run.vertical == glyph.vertical
                 && run.dir == glyph.dir
                 && run.orientation == orientation
+                && run.mcid == glyph.mcid
                 && follows_advance(run, glyph)
         });
 
@@ -361,6 +370,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 font: glyph.font.clone(),
                 font_size: glyph.font_size,
                 text_object: glyph.text_object,
+                mcid: glyph.mcid,
                 origin: glyph.origin,
                 advance: glyph.advance,
                 dir: glyph.dir,
@@ -536,11 +546,13 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
             line.bbox = line.bbox.union(bbox);
             line.runs.push(run);
         } else {
+            let mcid = run.mcid;
             lines.push(Line {
                 baseline,
                 orientation: run.orientation,
                 bbox,
                 runs: vec![run],
+                mcids: mcid.into_iter().collect(),
                 text: String::new(),
             });
         }
@@ -561,6 +573,13 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 a_projection.cmp(&b_projection)
             }
         });
+        // Marked-content ids follow the final run order, deduped.
+        line.mcids = line
+            .runs
+            .iter()
+            .filter_map(|run| run.mcid)
+            .collect::<Vec<u32>>();
+        line.mcids.dedup();
         let visual: String = line.runs.iter().map(|run| run.text.as_str()).collect();
         line.text = logical_line_text(&visual);
     }
@@ -792,6 +811,28 @@ mod tests {
         glyph
     }
 
+    #[test]
+    fn a_structure_boundary_splits_runs_but_keeps_the_line() {
+        // Same style, same advance chain, different marked-content ids: the
+        // run splits at the structure boundary while the line keeps both
+        // parts and carries both ids for the structure-tree join.
+        let m = MICRO_POINTS_PER_POINT;
+        let mut first = glyph("A", 100 * m, 200 * m);
+        first.mcid = Some(0);
+        let mut second = glyph("B", 107 * m, 200 * m);
+        second.mcid = Some(1);
+        let mut page = LayoutPage::new(0, Default::default());
+        page.glyphs = vec![first, second];
+        page.group();
+        assert_eq!(page.blocks.len(), 1, "one block across the boundary");
+        let lines = &page.blocks[0].lines;
+        assert_eq!(lines.len(), 1, "one line across the boundary");
+        assert_eq!(lines[0].runs.len(), 2, "the boundary splits the run");
+        assert_eq!(lines[0].runs[0].mcid, Some(0));
+        assert_eq!(lines[0].runs[1].mcid, Some(1));
+        assert_eq!(lines[0].mcids, vec![0, 1]);
+    }
+
     fn rotated_glyph(text: &str, x: i64, y: i64, orientation: (i64, i64)) -> Glyph {
         let mut glyph = glyph(text, x, y);
         let (a, b) = orientation;
@@ -916,6 +957,7 @@ mod tests {
             font: "F1".to_string(),
             font_size: 12 * m,
             text_object: 1,
+            mcid: None,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),
             dir: TextDirection::Ltr,
