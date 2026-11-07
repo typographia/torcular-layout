@@ -163,6 +163,10 @@ pub struct Glyph {
     pub gid: u32,
     /// Monotonic id of the `BT`/`ET` text object that emitted this glyph.
     pub text_object: u32,
+    /// Marked-content id of the enclosing `/P <</MCID ..>> BDC .. EMC` span,
+    /// joined against the structure tree.  `None` outside marked content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcid: Option<u32>,
     pub font: String,
     pub font_size: Coord,
     pub origin: Point,
@@ -741,6 +745,7 @@ mod tests {
             text: text.to_string(),
             gid: 0,
             text_object: 1,
+            mcid: None,
             font: "F1".to_string(),
             font_size: 12 * MICRO_POINTS_PER_POINT,
             origin: Point::new(x, y),
