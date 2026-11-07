@@ -607,6 +607,14 @@ fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
             if gap > line_height * 2 || horizontal_overlap(last.bbox, line.bbox) <= 0 {
                 continue;
             }
+            // Structure elements are block boundaries: a heading, a paragraph
+            // or a table cell marks its own content, so lines from disjoint
+            // marked-content ids never share a block even when the geometry
+            // would merge them.  Lines without marked content (untagged
+            // documents) keep the purely geometric behaviour.
+            if mcids_disjoint(&last.mcids, &line.mcids) {
+                continue;
+            }
             let score = gap.abs();
             if best.is_none_or(|(_, best_score)| score < best_score) {
                 best = Some((index, score));
@@ -627,6 +635,12 @@ fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
         }
     }
     blocks
+}
+
+/// True when two mcid sets are both non-empty and share no id: the lines
+/// belong to different structure elements, which are block boundaries.
+fn mcids_disjoint(a: &[u32], b: &[u32]) -> bool {
+    !a.is_empty() && !b.is_empty() && a.iter().all(|id| !b.contains(id))
 }
 
 fn line_font_size(line: &Line) -> Coord {
@@ -809,6 +823,24 @@ mod tests {
         );
         glyph.bbox_loose = glyph.bbox_tight;
         glyph
+    }
+
+    #[test]
+    fn disjoint_marked_content_ids_split_blocks() {
+        // Two lines close enough to merge geometrically, but tagged as
+        // different structure elements (a heading above its paragraph): the
+        // structure boundary wins and each becomes its own block.
+        let m = MICRO_POINTS_PER_POINT;
+        let mut heading = glyph("Heading", 100 * m, 300 * m);
+        heading.mcid = Some(0);
+        let mut body = glyph("Body text runs here", 100 * m, 282 * m);
+        body.mcid = Some(1);
+        let mut page = LayoutPage::new(0, Default::default());
+        page.glyphs = vec![heading, body];
+        page.group();
+        assert_eq!(page.blocks.len(), 2, "the structure boundary splits blocks");
+        assert_eq!(page.blocks[0].lines[0].mcids, vec![0]);
+        assert_eq!(page.blocks[1].lines[0].mcids, vec![1]);
     }
 
     #[test]
