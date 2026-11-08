@@ -500,6 +500,35 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 ((run.font_size.abs().min(line_size) as f64) * factor).max(1_000.0) as Coord;
             if line.orientation == run.orientation && (line.baseline - baseline).abs() <= tolerance
             {
+                if run.orientation % 180 == 0 {
+                    // Two columns can share a baseline.  A large gap along
+                    // the writing axis is a new line, not a word space; both
+                    // pdfium's text page and pdf.js keep columns separate.
+                    let run_low = run.origin.x.min(run.origin.x + run.advance.x);
+                    let run_high = run.origin.x.max(run.origin.x + run.advance.x);
+                    let mut line_low = Coord::MAX;
+                    let mut line_high = Coord::MIN;
+                    for line_run in &line.runs {
+                        line_low = line_low.min(line_run.origin.x);
+                        line_high = line_high.max(line_run.origin.x + line_run.advance.x);
+                    }
+                    let gap = if run_low > line_high {
+                        run_low - line_high
+                    } else if line_low > run_high {
+                        line_low - run_high
+                    } else {
+                        0
+                    };
+                    let limit = run
+                        .font_size
+                        .abs()
+                        .max(line_size)
+                        .saturating_mul(2)
+                        .max(12 * 1_000_000);
+                    if gap > limit {
+                        continue;
+                    }
+                }
                 if run.orientation != 0 {
                     // Rotated text with the same perpendicular baseline can
                     // still be far away along the writing axis.  Two separate
@@ -763,6 +792,32 @@ mod tests {
         let rect = Rect::new(10, 20, 40, 70);
         assert_eq!(rect.width(), 30);
         assert_eq!(rect.height(), 50);
+    }
+
+    #[test]
+    fn columns_do_not_merge_into_one_line() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.glyphs = vec![
+            glyph(
+                "A",
+                10 * MICRO_POINTS_PER_POINT,
+                100 * MICRO_POINTS_PER_POINT,
+            ),
+            glyph(
+                "B",
+                300 * MICRO_POINTS_PER_POINT,
+                100 * MICRO_POINTS_PER_POINT,
+            ),
+        ];
+        page.group();
+        let lines = page
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text.trim(), "A");
+        assert_eq!(lines[1].text.trim(), "B");
     }
 
     #[test]
