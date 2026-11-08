@@ -263,7 +263,7 @@ impl LayoutPage {
             return;
         }
 
-        self.glyphs = dedupe_overlapping(std::mem::take(&mut self.glyphs));
+        self.glyphs = flag_overlapping_duplicates(std::mem::take(&mut self.glyphs));
 
         let runs = build_runs(&self.glyphs);
         let lines = build_lines(runs, &self.glyphs);
@@ -271,10 +271,15 @@ impl LayoutPage {
     }
 }
 
-/// Collapse text drawn twice at almost the same place, such as a shadow pass
-/// or an accessibility duplicate.  pdfium's text page keeps the first
-/// occurrence.  `/ActualText` synthetics and whitespace are exempt.
-fn dedupe_overlapping(glyphs: Vec<Glyph>) -> Vec<Glyph> {
+/// Flag text drawn twice at almost the same place, such as a shadow pass or an
+/// accessibility duplicate.
+///
+/// Both copies stay in the semantic text stream and in glyph geometry; only
+/// the second copy carries `GlyphFlags::paint_duplicate`, which
+/// `tools/layout-diff.py` uses for the T1 glyph-geometry comparison.  Dropping
+/// the copy here corrupts overlapping words that share a starting letter.
+/// `/ActualText` synthetics and whitespace are exempt.
+fn flag_overlapping_duplicates(glyphs: Vec<Glyph>) -> Vec<Glyph> {
     const TOLERANCE: Coord = 700_000;
     let mut kept = Vec::with_capacity(glyphs.len());
     let mut seen: HashMap<(String, Coord, String), Vec<(Coord, Coord)>> = HashMap::new();
@@ -584,12 +589,12 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         line.text = logical_line_text(&visual);
     }
 
-    lines.sort_by(|a, b| {
-        b.bbox
-            .top
-            .cmp(&a.bbox.top)
-            .then(a.bbox.left.cmp(&b.bbox.left))
-    });
+    // Reading order is paint order: the lines stay in the order their first
+    // run was painted.  pdfium's text page emits text objects in content
+    // order and only sorts objects that share a baseline locally (x order
+    // inside `ProcessTextObject`); pdf.js returns text items in paint order.
+    // A global top/left sort here is a Torcular extension, not reference
+    // behaviour (document.allium D14).
     lines
 }
 
@@ -1043,6 +1048,82 @@ mod tests {
     fn visual_rtl_text_is_reordered_to_logical_order() {
         assert_eq!(logical_line_text("םולש"), "שלום");
         assert_eq!(logical_line_text("abc"), "abc");
+    }
+
+    #[test]
+    fn duplicate_paint_is_flagged_but_both_copies_stay() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        let first = glyph_at_size("A", 100 * m, 200 * m, 12);
+        let mut second = glyph_at_size("A", 100 * m, 200 * m, 12);
+        // A separate paint pass; same text, font, size and origin.
+        second.text_object = 2;
+        page.glyphs = vec![first, second];
+        page.group();
+
+        assert_eq!(page.glyphs.len(), 2, "both copies stay in glyph geometry");
+        assert!(!page.glyphs[0].flags.paint_duplicate);
+        assert!(page.glyphs[1].flags.paint_duplicate);
+        let text: String = page.blocks[0]
+            .lines
+            .iter()
+            .flat_map(|line| line.runs.iter())
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(text, "AA", "both copies stay in semantic text");
+    }
+
+    #[test]
+    fn actual_text_synthetics_are_not_flagged_as_duplicates() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        let painted = glyph_at_size("A", 100 * m, 200 * m, 12);
+        let mut synthetic = glyph_at_size("A", 100 * m, 200 * m, 12);
+        synthetic.flags.actual_text = true;
+        synthetic.text_object = 2;
+        page.glyphs = vec![painted, synthetic];
+        page.group();
+
+        assert!(!page.glyphs[1].flags.paint_duplicate);
+    }
+
+    #[test]
+    fn reading_order_follows_paint_order_not_visual_order() {
+        // The bottom line is painted first.  A global top/left sort would put
+        // the top line first; reference reading order is paint order.
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph_at_size("bottom", 100 * m, 100 * m, 12),
+            glyph_at_size("top", 100 * m, 300 * m, 12),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        let texts: Vec<String> = page.blocks[0]
+            .lines
+            .iter()
+            .map(|line| line.text.trim().to_string())
+            .collect();
+        assert_eq!(texts, vec!["bottom", "top"]);
+    }
+
+    #[test]
+    fn same_baseline_runs_are_sorted_locally_by_writing_axis() {
+        // A single text object may paint a same-baseline run out of visual
+        // order; the local sort restores left-to-right without reordering
+        // lines across the page.
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        page.glyphs = vec![
+            glyph_at_size("B", 140 * m, 200 * m, 12),
+            glyph_at_size("A", 100 * m, 200 * m, 12),
+        ];
+        page.group();
+
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].lines.len(), 1);
+        assert_eq!(page.blocks[0].lines[0].text, "AB");
     }
 
     #[test]
