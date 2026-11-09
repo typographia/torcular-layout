@@ -326,9 +326,15 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                     let on_baseline = (glyph.origin.y - last.origin.y).abs()
                         <= ((run.font_size as f64) * 0.2).abs() as Coord;
                     let gap = glyph.origin.x - (last.origin.x + last.advance.x);
-                    let threshold = ((run.font_size as f64) * 0.15).abs() as Coord;
+                    // pdfium's synthetic-space window (cpdf_textpage.cpp
+                    // :214-228): kerning below 0.102 em and column-scale
+                    // gaps above 0.6 em are not word breaks.
+                    let font = (run.font_size as f64).abs();
+                    let min_gap = (font * 0.102) as Coord;
+                    let max_gap = (font * 0.6) as Coord;
                     if on_baseline
-                        && gap > threshold
+                        && gap >= min_gap
+                        && gap <= max_gap
                         && !glyph.text.starts_with(' ')
                         && !run.text.ends_with(' ')
                     {
@@ -356,8 +362,14 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
             if !run.vertical {
                 if let Some(last) = run.glyphs.last().and_then(|index| glyphs.get(*index)) {
                     let gap = glyph.origin.x - (last.origin.x + last.advance.x);
-                    let threshold = ((run.font_size as f64) * 0.15).abs() as Coord;
-                    if gap > threshold && !glyph.text.starts_with(' ') && !run.text.ends_with(' ') {
+                    let font = (run.font_size as f64).abs();
+                    let min_gap = (font * 0.102) as Coord;
+                    let max_gap = (font * 0.6) as Coord;
+                    if gap >= min_gap
+                        && gap <= max_gap
+                        && !glyph.text.starts_with(' ')
+                        && !run.text.ends_with(' ')
+                    {
                         // A TJ gap is not a PDF glyph, but it is a word break in
                         // the text layer.  Keep it in the run text; the glyph
                         // indices still point only at real glyphs.
