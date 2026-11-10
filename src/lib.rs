@@ -576,6 +576,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     }
 
     merge_superscript_lines(&mut lines, glyphs);
+    split_lines_at_gutters(&mut lines, glyphs);
 
     for line in &mut lines {
         let axis = line.runs.first().map(run_axis).unwrap_or((1.0, 0.0));
@@ -611,7 +612,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
             .filter_map(|run| run.mcid)
             .collect::<Vec<u32>>();
         line.mcids.dedup();
-        let visual: String = line.runs.iter().map(|run| run.text.as_str()).collect();
+        let visual = join_runs_with_spaces(&line.runs);
         line.text = logical_line_text(&visual);
     }
 
@@ -622,6 +623,269 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     // A global top/left sort here is a Torcular extension, not reference
     // behaviour (document.allium D14).
     lines
+}
+
+/// Splits lines whose runs span a page-level column gutter.
+///
+/// Multi-column pages put the left column's line and the right column's
+/// continuation on one visual row, tens or hundreds of points apart.  A
+/// per-run gap threshold cannot tell those apart from wide word spaces —
+/// one was tried and rejected after full-corpus measurement (3×/2×/1.5×
+/// font sizes each net-broke more fixtures than they fixed; justified CJK
+/// lines genuinely contain larger intra-line gaps than two-column pitch).
+/// A gutter is page-level evidence instead: an empty vertical strip wide
+/// enough not to be a word space, with text covering at least half of the
+/// page's overall text height on EACH side.  pdf.js emits such text as
+/// separate items, so the split restores search, selection and extraction
+/// parity (pdf.js comments.pdf, tracemonkey.pdf and the 160F-2019 form
+/// family).
+fn split_lines_at_gutters(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
+    const MIN_GUTTER: Coord = 12 * 1_000_000; // 12pt — narrower is a word gap
+    const MIN_SUPPORT: f64 = 0.5; // each side covers half the text height
+
+    // Horizontal lines only.  Gutters are found from RUN-level x-intervals:
+    // the merged lines themselves may already bridge the column gap (a
+    // merged "left + right" line covers both columns), but no single run
+    // ever crosses a gutter.
+    let mut run_boxes: Vec<(Coord, Coord, Coord, Coord)> = Vec::new(); // x0,x1,y0,y1
+    for line in lines.iter().filter(|l| l.orientation == 0) {
+        for run in &line.runs {
+            let bbox = run_bbox(run, glyphs);
+            run_boxes.push((bbox.left, bbox.right, bbox.bottom, bbox.top));
+        }
+    }
+    if run_boxes.len() < 4 {
+        return;
+    }
+    let y_low = run_boxes.iter().map(|b| b.2).min().unwrap_or_default();
+    let y_high = run_boxes.iter().map(|b| b.3).max().unwrap_or_default();
+    let overall = (y_high - y_low) as f64;
+    if overall <= 0.0 {
+        return;
+    }
+
+    // Crossing density over x: full-width headers and footers cross the
+    // column strip, so an empty-interval test finds nothing.  A gutter is
+    // a strip at least MIN_GUTTER wide where at most a couple of runs
+    // cross (a word gap inside a paragraph is crossed by every line of
+    // that paragraph — orders of magnitude more).
+    let x_low = run_boxes.iter().map(|b| b.0).min().unwrap_or_default();
+    let x_high = run_boxes.iter().map(|b| b.1).max().unwrap_or_default();
+    const BIN: Coord = 2 * 1_000_000; // 2pt histogram bins
+    if x_high <= x_low {
+        return;
+    }
+    let bins = ((x_high - x_low) / BIN + 1) as usize;
+    let mut crossings = vec![0u32; bins];
+    for (start, end, _, _) in &run_boxes {
+        let first = ((start - x_low) / BIN).max(0) as usize;
+        let last = (((end - x_low) / BIN).max(0) as usize).min(bins - 1);
+        for bin in crossings[first..=last].iter_mut() {
+            *bin += 1;
+        }
+    }
+
+    /// Unioned y-extent of the runs lying fully on one side of `mid`.
+    let support = |left_side: bool, mid: Coord| -> f64 {
+        let mut ys: Vec<(Coord, Coord)> = run_boxes
+            .iter()
+            .filter(|b| if left_side { b.1 <= mid } else { b.0 >= mid })
+            .map(|b| (b.2, b.3))
+            .collect();
+        ys.sort_unstable();
+        let mut total = 0f64;
+        let mut current: Option<(Coord, Coord)> = None;
+        for (start, end) in ys {
+            match current {
+                Some((_, high)) if start <= high => {
+                    current = Some((current.unwrap().0, high.max(end)));
+                }
+                _ => {
+                    if let Some((low, high)) = current {
+                        total += (high - low) as f64;
+                    }
+                    current = Some((start, end));
+                }
+            }
+        }
+        if let Some((low, high)) = current {
+            total += (high - low) as f64;
+        }
+        total
+    };
+
+    // Maximal low-crossing strips at least MIN_GUTTER wide.  "Low" is
+    // relative to the page's typical text density (the median crossing
+    // count over non-empty bins): full-width headers cross a two-column
+    // strip a handful of times, while a word gap inside a paragraph is
+    // crossed by every line of that paragraph.  A strip qualifies as a
+    // gutter when its peak crossing count is at most half the median.
+    let mut positive: Vec<u32> = crossings.iter().copied().filter(|c| *c > 0).collect();
+    positive.sort_unstable();
+    let median = positive
+        .get(positive.len() / 2)
+        .copied()
+        .unwrap_or(u32::MAX);
+    let max_crossings = median / 2;
+    let mut gutters: Vec<Coord> = Vec::new();
+    let mut strip_start: Option<usize> = None;
+    for (index, &count) in crossings.iter().enumerate() {
+        if count <= max_crossings {
+            if strip_start.is_none() {
+                strip_start = Some(index);
+            }
+            continue;
+        }
+        if let Some(start) = strip_start.take() {
+            let width = ((index - start) as Coord) * BIN;
+            if width >= MIN_GUTTER {
+                let mid = x_low + ((start + index) as Coord) * (BIN / 2);
+                let left = support(true, mid);
+                let right = support(false, mid);
+                if left >= MIN_SUPPORT * overall && right >= MIN_SUPPORT * overall {
+                    gutters.push(mid);
+                }
+            }
+        }
+    }
+    if let Some(start) = strip_start.take() {
+        let index = bins;
+        let width = ((index - start) as Coord) * BIN;
+        if width >= MIN_GUTTER {
+            let mid = x_low + ((start + index) as Coord) * (BIN / 2);
+            let left = support(true, mid);
+            let right = support(false, mid);
+            if left >= MIN_SUPPORT * overall && right >= MIN_SUPPORT * overall {
+                gutters.push(mid);
+            }
+        }
+    }
+    if std::env::var("TORCULAR_DEBUG_GUTTER").is_ok() {
+        let strips: Vec<(usize, usize, u32)> = {
+            let mut out = Vec::new();
+            let mut start: Option<usize> = None;
+            for (index, &count) in crossings.iter().enumerate() {
+                if count <= max_crossings {
+                    if start.is_none() {
+                        start = Some(index);
+                    }
+                    continue;
+                }
+                if let Some(s) = start.take() {
+                    let peak = crossings[s..index].iter().copied().max().unwrap_or(0);
+                    out.push((s, index, peak));
+                }
+            }
+            if let Some(s) = start {
+                let peak = crossings[s..].iter().copied().max().unwrap_or(0);
+                out.push((s, bins, peak));
+            }
+            out.retain(|(a, b, _)| ((b - a) as Coord) * BIN >= MIN_GUTTER);
+            out
+        };
+        let profile: Vec<(i64, u32)> = (0..bins)
+            .step_by(2)
+            .map(|bin| (x_low / 1_000_000 + (bin as Coord) * 2, crossings[bin]))
+            .collect();
+        let min_count = *crossings.iter().min().unwrap_or(&0);
+        eprintln!("gutter profile (x-pt,count): {profile:?} min={min_count}");
+        eprintln!(
+            "gutter: runs={} bins={} gutters={:?} overall={:.1}pt strips(x-pt,width-pt,peak)={:?}",
+            run_boxes.len(),
+            bins,
+            gutters,
+            overall as f64 / 1e6,
+            strips
+                .iter()
+                .map(|(a, b, peak)| (
+                    (x_low + *a as Coord * BIN) / 1_000_000,
+                    ((*b - a) as Coord) * BIN / 1_000_000,
+                    peak
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    if gutters.is_empty() {
+        return;
+    }
+
+    // Split every line straddling a gutter into per-region lines.
+    let mut split: Vec<Line> = Vec::with_capacity(lines.len());
+    for line in lines.drain(..) {
+        if line.orientation != 0 {
+            split.push(line);
+            continue;
+        }
+        let axis = (1.0, 0.0);
+        let mut regions: Vec<Vec<TextRun>> = vec![Vec::new(); gutters.len() + 1];
+        let mut region_of = |projection: Coord| -> usize {
+            gutters.iter().filter(|&&g| projection > g).count()
+        };
+        let mut straddles = false;
+        for run in &line.runs {
+            let region = region_of(axis_projection(run.origin, axis));
+            if region != 0 {
+                straddles = true;
+            }
+            regions[region].push(run.clone());
+        }
+        if !straddles {
+            split.push(line);
+            continue;
+        }
+        // A full-width line (title, author block) flows continuously
+        // through the strip: its word spaces are far narrower than the
+        // gutter.  Keep it whole when the gap between the runs on the two
+        // sides of the first gutter is narrower than the gutter itself.
+        let mut kept_whole = false;
+        for gutter in &gutters {
+            let mut max_end_left = None;
+            let mut min_start_right = None;
+            for run in &line.runs {
+                let bbox = run_bbox(run, glyphs);
+                let projection = axis_projection(run.origin, axis);
+                if projection <= *gutter {
+                    max_end_left = Some(max_end_left.map_or(bbox.right, |v: Coord| v.max(bbox.right)));
+                } else {
+                    min_start_right =
+                        Some(min_start_right.map_or(bbox.left, |v: Coord| v.min(bbox.left)));
+                }
+            }
+            if let (Some(left_end), Some(right_start)) = (max_end_left, min_start_right) {
+                if right_start.saturating_sub(left_end) < MIN_GUTTER {
+                    kept_whole = true;
+                    break;
+                }
+            }
+        }
+        if kept_whole {
+            split.push(line);
+            continue;
+        }
+        for (index, runs) in regions.into_iter().enumerate() {
+            if runs.is_empty() {
+                continue;
+            }
+            if index == 0 && runs.len() == line.runs.len() {
+                split.push(line);
+                break;
+            }
+            let mut bbox = run_bbox(&runs[0], glyphs);
+            for run in &runs[1..] {
+                bbox = bbox.union(run_bbox(run, glyphs));
+            }
+            let mcid = runs.first().and_then(|run| run.mcid);
+            split.push(Line {
+                baseline: line.baseline,
+                orientation: line.orientation,
+                bbox,
+                runs,
+                mcids: mcid.into_iter().collect(),
+                text: String::new(),
+            });
+        }
+    }
+    *lines = split;
 }
 
 fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
@@ -698,6 +962,34 @@ fn horizontal_gap(a: Rect, b: Rect) -> Coord {
 /// raised above the normal baseline, so plain baseline matching gives them a
 /// line of their own.  They are still part of the neighbouring line when they
 /// are close to one of its runs and only a few characters long.
+/// Joins run texts, inserting a space where the gap between a run's end
+/// and the next run's start is word-sized.  Producers often paint words as
+/// separate text operations positioned after an explicit gap with no space
+/// glyph; pdf.js and pdfium both surface a synthetic space there, and
+/// search needs it ("Descriptors" "D.3.4" must match "Descriptors D.3.4").
+/// Runs chain without a gap when painted continuously, so this adds
+/// nothing for ordinary text; very large gaps are layout joins (column
+/// continuations), not missing spaces, and stay unspaced.
+fn join_runs_with_spaces(runs: &[TextRun]) -> String {
+    let mut text = String::new();
+    for (index, run) in runs.iter().enumerate() {
+        if index > 0 {
+            let previous = &runs[index - 1];
+            let size = run.font_size.max(previous.font_size);
+            let end = previous.origin.x + previous.advance.x;
+            let gap = run.origin.x - end;
+            let bounded = gap > size / 5 && gap < size * 4;
+            let ends_space = previous.text.ends_with(|ch: char| ch.is_whitespace());
+            let starts_space = run.text.starts_with(|ch: char| ch.is_whitespace());
+            if bounded && !ends_space && !starts_space && !text.ends_with(' ') {
+                text.push(' ');
+            }
+        }
+        text.push_str(&run.text);
+    }
+    text
+}
+
 fn merge_superscript_lines(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
     let mut index = 0;
     while index < lines.len() {
@@ -1138,7 +1430,9 @@ mod tests {
     fn same_baseline_runs_are_sorted_locally_by_writing_axis() {
         // A single text object may paint a same-baseline run out of visual
         // order; the local sort restores left-to-right without reordering
-        // lines across the page.
+        // lines across the page.  The runs sit 33pt apart, so the join
+        // inserts a synthetic word space — pdf.js and pdfium surface one
+        // for such gaps too.
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
         page.glyphs = vec![
@@ -1149,7 +1443,7 @@ mod tests {
 
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].lines.len(), 1);
-        assert_eq!(page.blocks[0].lines[0].text, "AB");
+        assert_eq!(page.blocks[0].lines[0].text, "A B");
     }
 
     #[test]
@@ -1177,5 +1471,72 @@ mod tests {
         assert!(page.glyphs.is_empty());
         assert!(page.blocks.is_empty());
         assert_eq!(page.page_box.rotate, 0);
+    }
+}
+
+#[cfg(test)]
+mod gutter_split_tests {
+    use super::*;
+
+    // Two columns sharing a baseline: the left column's line and the right
+    // column's continuation merge into one Line, and a page gutter between
+    // the columns must split them again (pdf.js comments.pdf).
+    #[test]
+    fn gutter_splits_two_column_lines() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let m = MICRO_POINTS_PER_POINT;
+        let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
+            Glyph {
+                text: text.to_string(),
+                gid: 0,
+                text_object: 1,
+                mcid: None,
+                font: "F1".to_string(),
+                font_size: 12 * m,
+                origin: Point::new(x, y),
+                advance: Point::new(10 * m, 0),
+                trm: [12 * m, 0, 0, 12 * m, x, y],
+                bbox_tight: Rect::new(x, y - 2 * m, x + 10 * m, y + 8 * m),
+                bbox_loose: Rect::new(x, y - 2 * m, x + 10 * m, y + 9 * m),
+                render_mode: 0,
+                dir: TextDirection::Ltr,
+                vertical: false,
+                flags: GlyphFlags::default(),
+            }
+        };
+        let mut glyphs = Vec::new();
+        // Left column lines at y=200, 186, 172 (x 100..260), right column
+        // lines at the same baselines (x 300..460).
+        let mut push = |text: &str, x: i64, y: i64, glyphs: &mut Vec<Glyph>| {
+            for (index, ch) in text.chars().enumerate() {
+                glyphs.push(local_glyph(&ch.to_string(), x + index as i64 * 10 * m, y));
+            }
+        };
+        for y in [200, 186, 172] {
+            push("LEFTCOLUMN", 100 * m, y * m, &mut glyphs);
+            push("RIGHTCOLUMN", 300 * m, y * m, &mut glyphs);
+        }
+        page.glyphs = glyphs;
+        page.group();
+        // Without the split the same-baseline left/right runs merge into
+        // three lines "LEFTCOLUMNRIGHTCOLUMN"; the gutter must separate
+        // them into six.
+        let texts: Vec<String> = page
+            .blocks
+            .iter()
+            .flat_map(|b| b.lines.iter().map(|l| l.text.clone()))
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "LEFTCOLUMN"),
+            "no split line 'LEFTCOLUMN' in {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "RIGHTCOLUMN"),
+            "no split line 'RIGHTCOLUMN' in {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("LEFTCOLUMNRIGHT")),
+            "still merged: {texts:?}"
+        );
     }
 }
