@@ -579,8 +579,22 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
 
     for line in &mut lines {
         let axis = line.runs.first().map(run_axis).unwrap_or((1.0, 0.0));
-        let rtl =
-            line.runs.iter().all(|run| run.dir == TextDirection::Rtl) && line.orientation == 0;
+        // Right-to-left reversal needs BOTH signals: the text is
+        // Unicode-RTL (Arabic, Hebrew, Old Hungarian) and the glyphs really
+        // march leftwards in paint order.  Either alone is not RTL layout —
+        // a specimen of Old Hungarian paints codes 0x13C.. with positive
+        // advances (pdf.js bug1175962.pdf extracts painted order), and a
+        // Latin run pair painted out of visual order still sorts left-to-
+        // right.  Reversal inverts the sort only when both agree: every run
+        // is RTL and the first run sits right of the last.
+        let rtl = line.orientation == 0
+            && line.runs.len() > 1
+            && line.runs.iter().all(|run| run.dir == TextDirection::Rtl)
+            && {
+                let first = run_visual_projection(line.runs.first().unwrap(), axis, glyphs);
+                let last = run_visual_projection(line.runs.last().unwrap(), axis, glyphs);
+                first > last
+            };
         line.runs.sort_by(|a, b| {
             let a_projection = run_visual_projection(a, axis, glyphs);
             let b_projection = run_visual_projection(b, axis, glyphs);
