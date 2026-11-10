@@ -760,51 +760,6 @@ fn split_lines_at_gutters(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
             }
         }
     }
-    if std::env::var("TORCULAR_DEBUG_GUTTER").is_ok() {
-        let strips: Vec<(usize, usize, u32)> = {
-            let mut out = Vec::new();
-            let mut start: Option<usize> = None;
-            for (index, &count) in crossings.iter().enumerate() {
-                if count <= max_crossings {
-                    if start.is_none() {
-                        start = Some(index);
-                    }
-                    continue;
-                }
-                if let Some(s) = start.take() {
-                    let peak = crossings[s..index].iter().copied().max().unwrap_or(0);
-                    out.push((s, index, peak));
-                }
-            }
-            if let Some(s) = start {
-                let peak = crossings[s..].iter().copied().max().unwrap_or(0);
-                out.push((s, bins, peak));
-            }
-            out.retain(|(a, b, _)| ((b - a) as Coord) * BIN >= MIN_GUTTER);
-            out
-        };
-        let profile: Vec<(i64, u32)> = (0..bins)
-            .step_by(2)
-            .map(|bin| (x_low / 1_000_000 + (bin as Coord) * 2, crossings[bin]))
-            .collect();
-        let min_count = *crossings.iter().min().unwrap_or(&0);
-        eprintln!("gutter profile (x-pt,count): {profile:?} min={min_count}");
-        eprintln!(
-            "gutter: runs={} bins={} gutters={:?} overall={:.1}pt strips(x-pt,width-pt,peak)={:?}",
-            run_boxes.len(),
-            bins,
-            gutters,
-            overall as f64 / 1e6,
-            strips
-                .iter()
-                .map(|(a, b, peak)| (
-                    (x_low + *a as Coord * BIN) / 1_000_000,
-                    ((*b - a) as Coord) * BIN / 1_000_000,
-                    peak
-                ))
-                .collect::<Vec<_>>()
-        );
-    }
     if gutters.is_empty() {
         return;
     }
