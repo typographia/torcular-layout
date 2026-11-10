@@ -489,7 +489,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         // A slightly wider baseline band keeps digits or small glyphs that
         // sit a fraction of a point above/below the visual line together.
         let bbox = run_bbox(&run, glyphs);
-        let mut same_object_index = None;
+        let mut same_object_index: Option<(Coord, usize)> = None;
         let mut fallback_index = None;
         for (index, line) in lines.iter().enumerate() {
             // Use the smaller face when a large heading sits near small
@@ -552,13 +552,25 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                     }
                 }
                 if same_object {
-                    same_object_index = Some(index);
-                    break;
+                    // Several same-object lines can fall inside the wide
+                    // band (form columns share one text object with a few
+                    // points of leading).  Take the CLOSEST baseline, not
+                    // the first in paint order — a 4.7pt-away body line
+                    // must win over the band heading above it
+                    // (pdf.js comments.pdf: the trailing "a" of
+                    // "…JavaScript in a" belongs to its own line).
+                    let distance = (line.baseline - baseline).abs();
+                    if same_object_index.is_none_or(|(best, _)| distance < best) {
+                        same_object_index = Some((distance, index));
+                    }
                 }
                 fallback_index.get_or_insert(index);
             }
         }
-        if let Some(index) = same_object_index.or(fallback_index) {
+        let chosen = same_object_index
+            .map(|(_, index)| index)
+            .or(fallback_index);
+        if let Some(index) = chosen {
             let line = &mut lines[index];
             line.bbox = line.bbox.union(bbox);
             line.runs.push(run);
@@ -933,7 +945,13 @@ fn join_runs_with_spaces(runs: &[TextRun]) -> String {
             let size = run.font_size.max(previous.font_size);
             let end = previous.origin.x + previous.advance.x;
             let gap = run.origin.x - end;
-            let bounded = gap > size / 5 && gap < size * 4;
+            // Calibrated against the oracles: a 0.2-size gap inside a word
+            // painted as separate positioned runs gets NO space from pdf.js
+            // or pdfium (pdf.js bug1815476 'domicilio', 'abonada',
+            // '25,90'), while a 1.0-size gap between words without space
+            // glyphs gets one from pdf.js (pdf.js comments.pdf
+            // 'Descriptors D.3.4').  Half a font size separates the two.
+            let bounded = gap > size / 2 && gap < size * 4;
             let ends_space = previous.text.ends_with(|ch: char| ch.is_whitespace());
             let starts_space = run.text.starts_with(|ch: char| ch.is_whitespace());
             if bounded && !ends_space && !starts_space && !text.ends_with(' ') {
