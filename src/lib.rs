@@ -676,6 +676,12 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                     LineDecision::StartNewLine
                 } else if delta_perp.abs() > limit {
                     // Jumped more than one rise-corrected line height.
+                    // Equal row spacing (leading == font size) stays: pdf.js
+                    // splits such rows only when its raw-float |advanceY|
+                    // exceeds height by an accumulation epsilon
+                    // (issue11913's 9.6032-on-9.6032 header rows), which
+                    // micro-point geometry cannot reproduce — the fixture is
+                    // registered.
                     LineDecision::StartNewLine
                 } else {
                     // Thin gaps, backward jumps and flow spaces all stay in
