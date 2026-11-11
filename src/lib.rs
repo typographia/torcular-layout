@@ -359,11 +359,16 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                     && run.orientation == orientation
                     && run.mcid == glyph.mcid =>
             {
-                if run.vertical || orientation != 0 {
-                    // Rotated and vertical runs keep the proximity path:
-                    // the chunk conditions are horizontal-axis geometry.
+                if run.vertical {
+                    // Vertical writing keeps the proximity path: the chunk
+                    // conditions are the horizontal-branch geometry.
                     follows_advance(run, glyph)
                 } else {
+                    // The axis is the run's own text direction — pdf.js
+                    // rotates the comparison into text space for 90/180/270
+                    // and applies the inverse rotation for arbitrary angles
+                    // (evaluator.js:2770-2800), so the chunk conditions
+                    // project onto the axis the same way for rotated runs.
                     // shouldAddWhitepsace (evaluator.js:2524-2530): the
                     // last two consumed chars are non-whitespace followed
                     // by whitespace.
@@ -379,6 +384,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                     match last_visible_glyph(run, glyphs) {
                         Some(anchor) => continues_chunk(
                             run.dir,
+                            axis,
                             anchor,
                             ws_before,
                             glyph,
@@ -455,6 +461,7 @@ fn last_visible_glyph<'a>(run: &TextRun, glyphs: &'a [Glyph]) -> Option<&'a Glyp
 /// |fontSize|, the Y column is the item height.
 fn continues_chunk(
     dir: TextDirection,
+    axis: (f64, f64),
     anchor: &Glyph,
     ws_before: bool,
     glyph: &Glyph,
@@ -462,8 +469,12 @@ fn continues_chunk(
 ) -> bool {
     let size_h = (anchor.trm[0] as f64).hypot(anchor.trm[1] as f64).abs().max(1_000.0);
     let height = (anchor.trm[2] as f64).hypot(anchor.trm[3] as f64).abs().max(1_000.0);
-    let advance_x = glyph.origin.x - (anchor.origin.x + anchor.pen.x);
-    let advance_y = glyph.origin.y - anchor.origin.y;
+    let advance_x = ((glyph.origin.x - (anchor.origin.x + anchor.pen.x)) as f64 * axis.0
+        + (glyph.origin.y - (anchor.origin.y + anchor.pen.y)) as f64 * axis.1)
+        as Coord;
+    let advance_y = ((glyph.origin.x - anchor.origin.x) as f64 * (-axis.1)
+        + (glyph.origin.y - anchor.origin.y) as f64 * axis.0)
+        as Coord;
     let backward = match dir {
         TextDirection::Rtl => advance_x > (0.2 * size_h) as Coord,
         _ => advance_x < (-0.2 * size_h) as Coord,
@@ -1173,9 +1184,12 @@ mod tests {
     }
 
     #[test]
-    fn rotated_labels_far_apart_stay_on_separate_lines() {
+    fn rotated_labels_follow_the_chunk_conditions() {
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
+        // Forward jumps along the 90-degree axis chain into one chunk —
+        // pdf.js's compareWithLastPosition only flushes on backward jumps,
+        // perpendicular shifts past VERTICAL_SHIFT_RATIO, and EOLs.
         page.glyphs = vec![
             rotated_glyph("A", 100 * m, 100 * m, (0, 1)),
             rotated_glyph("B", 100 * m, 200 * m, (0, 1)),
@@ -1183,7 +1197,18 @@ mod tests {
         page.group();
 
         let line_count: usize = page.blocks.iter().map(|block| block.lines.len()).sum();
-        assert_eq!(line_count, 2);
+        assert_eq!(line_count, 1, "forward-axis jumps stay one line");
+
+        // A perpendicular jump past 0.25 x height flushes the chunk.
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.glyphs = vec![
+            rotated_glyph("A", 100 * m, 100 * m, (0, 1)),
+            rotated_glyph("B", 110 * m, 200 * m, (0, 1)),
+        ];
+        page.group();
+
+        let line_count: usize = page.blocks.iter().map(|block| block.lines.len()).sum();
+        assert_eq!(line_count, 2, "perpendicular shift splits the chunk");
     }
 
     #[test]
