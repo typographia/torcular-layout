@@ -491,25 +491,21 @@ fn continues_chunk(
         return false;
     }
     let gap = advance_x;
-    // A space-in-flow gap contributes a word space and the chunk
-    // continues.  pdf.js's addFakeSpaces also flushes the text content
-    // item after pushing the space (evaluator.js:3172) — a chunk split —
-    // but porting that split regressed five fixtures: pdf.js's advanceX
-    // is normalized by textAdvanceScale while the window scales by
-    // fontSize, so the effective device-space window depends on the
-    // Tf/Tm scale pairing in ways the raw conditions do not expose
-    // (issue3205r's math fragments and issue20232/issue20513/issue22044
-    // disagree).  The dual-mechanism study needs an instrumented pdf.js
-    // pass; until then the chunk continues and the join applies the
-    // window.
+    // pdf.js's addFakeSpaces (pdf.worker.mjs 6.5.438, matching evaluator.js
+    // :3152-3176): an advance inside the space-in-flow window (0.102,
+    // 0.6] x font size pushes a word space into the chunk and the chunk
+    // CONTINUES; an advance PAST the window flushes the chunk and pushes
+    // a standalone whitespace item — every forward gap wider than
+    // 0.6 x font size is a chunk boundary.  The join's window re-inserts
+    // the word space between the split runs.
     if gap > (0.102 * size_h) as Coord
-        && gap < (0.6 * size_h) as Coord
+        && gap <= (0.6 * size_h) as Coord
         && !glyph.text.starts_with(' ')
         && !anchor.text.ends_with(' ')
     {
         *synthetic_space = true;
     }
-    true
+    gap <= (0.6 * size_h) as Coord
 }
 
 fn follows_advance(run: &TextRun, glyph: &Glyph) -> bool {
@@ -624,29 +620,21 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
             continue;
         }
 
-        // Rotated runs keep single-run lines (rotated grouping stays a
-        // later slice); a rotated run flushes any horizontal accumulation.
-        if run.orientation != 0 {
-            ws_pending = false;
-            if let Some(line) = current.take() {
-                lines.push(line);
-            }
-            let mcid = run.mcid;
-            lines.push(Line {
-                baseline,
-                orientation: run.orientation,
-                bbox,
-                runs: vec![run],
-                mcids: mcid.into_iter().collect(),
-                text: String::new(),
-            });
-            continue;
-        }
+        // Rotated runs walk the same way: pdf.js's chunk conditions are
+        // axis-agnostic (compareWithLastPosition rotates into text space)
+        // and its rotated-line grouping chains items on the axis — a
+        // chunk split at a wide forward gap stays the same line.
 
         let decision = match &mut current {
             None => LineDecision::StartNewLine,
             Some(line) => {
                 let last = line.runs.last().expect("line holds runs");
+                // An orientation change between runs starts a new line:
+                // pdf.js's cross-rotation compares mix frames and flush,
+                // and its line grouping separates items by rounded axis.
+                if run.orientation != last.orientation {
+                    LineDecision::StartNewLine
+                } else {
                 let last_axis = run_axis(last);
                 let last_end = run_anchor(last, glyphs);
                 let delta_along = ((run.origin.x - last_end.x) as f64 * last_axis.0
@@ -662,30 +650,55 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 // height branch — the backward-jump branch tests the RAW
                 // advanceY (:2913), rise baked into both transforms.
                 let delta_perp = delta_perp_raw - (run.rise - last.rise);
-                // All three thresholds scale by the CURRENT chunk's font
-                // size — height and negativeSpaceMax are set once at chunk
-                // init from the chunk's first glyph (evaluator.js
-                // ensureTextContentItem), never from the incoming glyph.
-                let limit = last.font_size.abs().max(1_000);
+                // All three thresholds come from the CURRENT chunk's
+                // transform, set once at chunk init from its first glyph
+                // (evaluator.js ensureTextContentItem): height =
+                // hypot(trm[2], trm[3]), the horizontal scale =
+                // hypot(trm[0], trm[1]) — never from the incoming glyph.
+                let (size_h, height) = last
+                    .glyphs
+                    .iter()
+                    .rev()
+                    .find_map(|&index| {
+                        glyphs.get(index).filter(|g| !walk_invisible(&g.text))
+                    })
+                    .map(|g| {
+                        (
+                            (g.trm[0] as f64).hypot(g.trm[1] as f64).abs().max(1_000.0),
+                            (g.trm[2] as f64).hypot(g.trm[3] as f64).abs().max(1_000.0),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        let s = last.font_size.abs().max(1_000) as f64;
+                        (s, s)
+                    });
 
                 // The oracle repairs pdf.js's hasEOL omissions between
                 // two text objects with different baselines, capping the
                 // window at 12pt so large display type does not swallow
                 // small baseline jumps (text-run-diff pdfjs_lines: |dy| >
                 // max(2, min(size, 12))).
-                let baseline_jump = 2_000_000i64.max(limit.min(12 * 1_000_000));
+                let baseline_jump =
+                    2_000_000i64.max((height as i64).min(12 * 1_000_000));
                 // pdf.js horizontal branch (evaluator.js:2905-2945):
                 if delta_perp_raw.abs() > baseline_jump {
                     // Baseline change past the repair window.
                     LineDecision::StartNewLine
+                } else if run.orientation != 0 && delta_perp_raw.abs() > 4 * 1_000_000 {
+                    // The oracle's rotated grouping chains items on one
+                    // axis within a 4pt perpendicular baseline tolerance
+                    // (text-run-diff pdfjs_rotated_lines); a wider jump is
+                    // a second parallel row (issue9949: two 10-degree rows
+                    // 10pt apart stay separate groups).
+                    LineDecision::StartNewLine
                 } else if delta_along
-                    < -(NEGATIVE_SPACE_MAX * limit as f64) as Coord
-                    && delta_perp_raw.abs() > limit / 2
+                    < -(NEGATIVE_SPACE_MAX * size_h) as Coord
+                    && delta_perp_raw.abs() > (height / 2.0) as Coord
                 {
                     // Jumped left beyond a word boundary AND half a line
                     // height away: EOL.
                     LineDecision::StartNewLine
-                } else if delta_perp.abs() > limit {
+                } else if delta_perp.abs() > height as Coord {
                     // Jumped more than one rise-corrected line height.
                     // Equal row spacing (leading == font size) stays: pdf.js
                     // splits such rows only when its raw-float |advanceY|
@@ -700,6 +713,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                     // continues); the synthetic-space window applies at join
                     // time.
                     LineDecision::ContinueLine
+                }
                 }
             }
         };
@@ -745,14 +759,15 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
 
     // Finalize: mcids follow run order; text joins runs in line order.
     for line in &mut lines {
-        // The oracle's line text orders pdf.js items by x (they arrive in
-        // content-operator order, which form pages scramble); order the
-        // runs along the line axis the same way.  The key is the first
+        // The oracle's line text orders pdf.js items along the line axis
+        // (they arrive in content-operator order, which form pages
+        // scramble); order the runs the same way.  The key is the first
         // painted glyph — a leading space's origin can belong to an
         // overlapping copy — and the sort is stable, keeping paint order
         // for equal projections.
+        let axis = run_axis(line.runs.first().expect("line holds runs"));
         line.runs
-            .sort_by_key(|run| run_visual_projection(run, (1.0, 0.0), glyphs));
+            .sort_by_key(|run| run_visual_projection(run, axis, glyphs));
         line.mcids = line
             .runs
             .iter()
@@ -859,15 +874,14 @@ fn join_runs_with_spaces(runs: &[TextRun], glyphs: &[Glyph]) -> String {
             let size = run.font_size.max(previous.font_size);
             let end = run_anchor(previous, glyphs).x;
             let gap = run.origin.x - end;
-            // pdf.js's space-in-flow window (evaluator.js:2558-2559):
-            // [0.102, 0.6] x font size, for TJ kerning and positioned-item
-            // gaps alike.  issue19971's bullet gap (0.14 x size) gets a
-            // space from pdf.js; gaps past 0.6 are layout joins, not word
-            // boundaries.
-            // pdf.js space-in-flow window (evaluator.js:2558-2559):
-            // [0.102, 0.6] x font size.
-            let bounded =
-                gap > (size as f64 * 0.102) as Coord && gap < (size as f64 * 0.6) as Coord;
+            // pdf.js surfaces a word space for EVERY forward gap past
+            // 0.102 x font size: gaps inside the window push a fake space
+            // into the chunk str (addFakeSpaces), gaps past the window
+            // flush the chunk and push a standalone whitespace item — the
+            // oracle's x-sorted item join carries both.  issue3205r's math
+            // fragments ('D = log c') and issue19971's bullet gap (0.14 x
+            // size) both come from this.
+            let bounded = gap > (size as f64 * 0.102) as Coord;
             let ends_space = previous.text.ends_with(|ch: char| ch.is_whitespace());
             let starts_space = run.text.starts_with(|ch: char| ch.is_whitespace());
             if bounded && !ends_space && !starts_space && !text.ends_with(' ') {
@@ -1062,7 +1076,12 @@ mod tests {
         assert_eq!(page.blocks[0].lines.len(), 1);
         let line = &page.blocks[0].lines[0];
         assert_eq!(line.orientation, 90);
-        assert_eq!(line.runs[0].text, "AB");
+        // The 7pt forward jump passes the 0.6 x size window of the
+        // synthetic 1pt-scale transform, so the run splits — pdf.js's
+        // addFakeSpaces out-of-window flush — but the line keeps both
+        // runs (no EOL fired).
+        let text: String = line.runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(text, "AB");
     }
 
     #[test]
@@ -1309,7 +1328,9 @@ mod tests {
 
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].lines.len(), 1);
-        assert_eq!(page.blocks[0].lines[0].text, "AB");
+        // pdf.js pushes a whitespace item at the out-of-window 33pt gap,
+        // so the x-sorted join carries a space.
+        assert_eq!(page.blocks[0].lines[0].text, "A B");
     }
 
     #[test]
