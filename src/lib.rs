@@ -491,6 +491,17 @@ fn continues_chunk(
         return false;
     }
     let gap = advance_x;
+    // A space-in-flow gap contributes a word space and the chunk
+    // continues.  pdf.js's addFakeSpaces also flushes the text content
+    // item after pushing the space (evaluator.js:3172) — a chunk split —
+    // but porting that split regressed five fixtures: pdf.js's advanceX
+    // is normalized by textAdvanceScale while the window scales by
+    // fontSize, so the effective device-space window depends on the
+    // Tf/Tm scale pairing in ways the raw conditions do not expose
+    // (issue3205r's math fragments and issue20232/issue20513/issue22044
+    // disagree).  The dual-mechanism study needs an instrumented pdf.js
+    // pass; until then the chunk continues and the join applies the
+    // window.
     if gap > (0.102 * size_h) as Coord
         && gap < (0.6 * size_h) as Coord
         && !glyph.text.starts_with(' ')
