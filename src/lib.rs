@@ -662,7 +662,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 // window at 12pt so large display type does not swallow
                 // small baseline jumps (text-run-diff pdfjs_lines: |dy| >
                 // max(2, min(size, 12))).
-                let baseline_jump = 2 * 1_000_000i64.max(limit.min(12 * 1_000_000));
+                let baseline_jump = 2_000_000i64.max(limit.min(12 * 1_000_000));
                 // pdf.js horizontal branch (evaluator.js:2905-2945):
                 if delta_perp_raw.abs() > baseline_jump {
                     // Baseline change past the repair window.
