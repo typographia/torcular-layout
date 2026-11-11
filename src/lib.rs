@@ -496,7 +496,6 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     // boundaries come from the same jump conditions pdf.js uses to set
     // hasEOL, so line partitions match the text oracle by construction.
     const NEGATIVE_SPACE_MAX: f64 = 0.2; // evaluator.js:2550
-    const SPACE_IN_FLOW_MAX: f64 = 0.6; // evaluator.js:2559
 
     let mut lines: Vec<Line> = Vec::new();
     let mut current: Option<Line> = None;
@@ -915,13 +914,15 @@ fn join_runs_with_spaces(runs: &[TextRun]) -> String {
             let size = run.font_size.max(previous.font_size);
             let end = previous.origin.x + previous.advance.x;
             let gap = run.origin.x - end;
-            // Calibrated against the oracles: a 0.2-size gap inside a word
-            // painted as separate positioned runs gets NO space from pdf.js
-            // or pdfium (pdf.js bug1815476 'domicilio', 'abonada',
-            // '25,90'), while a 1.0-size gap between words without space
-            // glyphs gets one from pdf.js (pdf.js comments.pdf
-            // 'Descriptors D.3.4').  Half a font size separates the two.
-            let bounded = gap > size / 2 && gap < size * 4;
+            // pdf.js's space-in-flow window (evaluator.js:2558-2559):
+            // [0.102, 0.6] x font size, for TJ kerning and positioned-item
+            // gaps alike.  issue19971's bullet gap (0.14 x size) gets a
+            // space from pdf.js; gaps past 0.6 are layout joins, not word
+            // boundaries.
+            // pdf.js space-in-flow window (evaluator.js:2558-2559):
+            // [0.102, 0.6] x font size.
+            let bounded =
+                gap > (size as f64 * 0.102) as Coord && gap < (size as f64 * 0.6) as Coord;
             let ends_space = previous.text.ends_with(|ch: char| ch.is_whitespace());
             let starts_space = run.text.starts_with(|ch: char| ch.is_whitespace());
             if bounded && !ends_space && !starts_space && !text.ends_with(' ') {
