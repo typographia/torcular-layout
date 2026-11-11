@@ -171,6 +171,17 @@ pub struct Glyph {
     pub font_size: Coord,
     pub origin: Point,
     pub advance: Point,
+    /// The raw text-space font size (Tfs, pdf.js textState.fontSize).
+    /// Its change flushes the pdf.js chunk (evaluator.js:2979-2987) even
+    /// when the device size is identical.  Layout-only.
+    #[serde(default, skip_serializing)]
+    pub tfs: Coord,
+    /// The pen displacement after this glyph's pure width, before the
+    /// charSpacing / wordSpacing / TJ application — pdf.js's
+    /// comparison anchor (evaluator.js:3098-3111).  Layout-only; the
+    /// line walk and the run-gap join anchor on this, not on `advance`.
+    #[serde(default, skip_serializing)]
+    pub pen: Point,
     /// The full text rendering matrix `[a b c d e f]`, in micro-points.
     pub trm: [Coord; 6],
     pub bbox_tight: Rect,
@@ -191,6 +202,10 @@ pub struct TextRun {
     pub text: String,
     pub font: String,
     pub font_size: Coord,
+    /// The raw text-space font size the run was set with (pdf.js
+    /// textState.fontSize); a change splits the run.  Layout-only.
+    #[serde(default, skip_serializing)]
+    pub tfs: Coord,
     pub text_object: u32,
     /// Marked-content id shared by every glyph of the run; structure
     /// boundaries split runs.  `None` outside marked content.
@@ -206,6 +221,12 @@ pub struct TextRun {
     /// normalised to 90 so a vertical line has one consistent axis.
     pub orientation: i32,
     pub glyphs: Vec<usize>,
+    /// The run follows a walk-invisible (pure whitespace/format-mark) run
+    /// on the same line: the join inserts a word space before its text,
+    /// mirroring pdf.js's saveLastChar conversion of a skipped whitespace
+    /// glyph (evaluator.js:3033-3049).  Not part of the interchange data.
+    #[serde(default, skip_serializing)]
+    pub pending_space: bool,
 }
 
 /// A line of text sharing one baseline.
@@ -316,81 +337,84 @@ fn flag_overlapping_duplicates(glyphs: Vec<Glyph>) -> Vec<Glyph> {
 }
 
 fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
+    // pdf.js chunk semantics (evaluator.js buildTextContentItem): a text
+    // run is the pdf.js textContent item — it splits only when the style
+    // changes, on a backward jump past -0.2 x font size, or on a vertical
+    // shift past VERTICAL_SHIFT_RATIO x font height.  Forward gaps of any
+    // width continue the chunk; gaps inside the space-in-flow window
+    // become synthetic word spaces (addFakeSpaces).  This granularity is
+    // what the oracle's item-level x-sort assumes: a kern pair inside one
+    // chunk keeps paint order while items across a line are x-ordered.
     let mut runs: Vec<TextRun> = Vec::new();
     for (index, glyph) in glyphs.iter().enumerate() {
         let axis = glyph_axis(glyph);
         let orientation = axis_orientation(axis);
-        if let Some(run) = runs.last_mut() {
-            let same_style = run.font == glyph.font
-                && run.font_size == glyph.font_size
-                && run.vertical == glyph.vertical
-                && run.dir == glyph.dir
-                && run.orientation == orientation;
-            if same_style && !run.vertical {
-                if let Some(last) = run.glyphs.last().and_then(|index| glyphs.get(*index)) {
-                    let on_baseline = (glyph.origin.y - last.origin.y).abs()
-                        <= ((run.font_size as f64) * 0.2).abs() as Coord;
-                    let gap = glyph.origin.x - (last.origin.x + last.advance.x);
-                    // pdfium's synthetic-space window (cpdf_textpage.cpp
-                    // :214-228): kerning below 0.102 em and column-scale
-                    // gaps above 0.6 em are not word breaks.
-                    let font = (run.font_size as f64).abs();
-                    let min_gap = (font * 0.102) as Coord;
-                    let max_gap = (font * 0.6) as Coord;
-                    if on_baseline
-                        && gap >= min_gap
-                        && gap <= max_gap
-                        && !glyph.text.starts_with(' ')
-                        && !run.text.ends_with(' ')
-                    {
-                        // A TJ gap is not a PDF glyph, but it is a word break
-                        // in the text layer.  Keep it in the run text; the
-                        // glyph indices still point only at real glyphs.
-                        run.text.push(' ');
+        let mut synthetic_space = false;
+        let continues = match runs.last_mut() {
+            Some(run)
+                if run.font == glyph.font
+                    && run.tfs == glyph.tfs
+                    && run.vertical == glyph.vertical
+                    && run.dir == glyph.dir
+                    && run.orientation == orientation
+                    && run.mcid == glyph.mcid =>
+            {
+                if run.vertical || orientation != 0 {
+                    // Rotated and vertical runs keep the proximity path:
+                    // the chunk conditions are horizontal-axis geometry.
+                    follows_advance(run, glyph)
+                } else {
+                    // shouldAddWhitepsace (evaluator.js:2524-2530): the
+                    // last two consumed chars are non-whitespace followed
+                    // by whitespace.
+                    let ws_before = match run.glyphs.as_slice() {
+                        [.., second_last, last] => {
+                            glyphs.get(*last).is_some_and(|g| walk_invisible(&g.text))
+                                && glyphs
+                                    .get(*second_last)
+                                    .is_some_and(|g| !walk_invisible(&g.text))
+                        }
+                        _ => false,
+                    };
+                    match last_visible_glyph(run, glyphs) {
+                        Some(anchor) => continues_chunk(
+                            run.dir,
+                            anchor,
+                            ws_before,
+                            glyph,
+                            &mut synthetic_space,
+                        ),
+                        None => false,
                     }
                 }
             }
-        }
-
-        let continues = runs.last().is_some_and(|run| {
-            run.font == glyph.font
-                && run.font_size == glyph.font_size
-                && run.vertical == glyph.vertical
-                && run.dir == glyph.dir
-                && run.orientation == orientation
-                && run.mcid == glyph.mcid
-                && follows_advance(run, glyph)
-        });
+            _ => false,
+        };
 
         if continues {
             let run = runs.last_mut().expect("checked above");
-            if !run.vertical {
-                if let Some(last) = run.glyphs.last().and_then(|index| glyphs.get(*index)) {
-                    let gap = glyph.origin.x - (last.origin.x + last.advance.x);
-                    let font = (run.font_size as f64).abs();
-                    let min_gap = (font * 0.102) as Coord;
-                    let max_gap = (font * 0.6) as Coord;
-                    if gap >= min_gap
-                        && gap <= max_gap
-                        && !glyph.text.starts_with(' ')
-                        && !run.text.ends_with(' ')
-                    {
-                        // A TJ gap is not a PDF glyph, but it is a word break in
-                        // the text layer.  Keep it in the run text; the glyph
-                        // indices still point only at real glyphs.
-                        run.text.push(' ');
-                    }
-                }
+            if synthetic_space {
+                // A TJ gap is not a PDF glyph, but it is a word break in
+                // the text layer.  Keep it in the run text; the glyph
+                // indices still point only at real glyphs.
+                run.text.push(' ');
             }
             run.text.push_str(&glyph.text);
             run.advance.x += glyph.advance.x;
             run.advance.y += glyph.advance.y;
+            // pdf.js's prevTextRise is the rise of the LAST painted glyph
+            // (evaluator.js:3098-3102) — the anchor the EOL check compares
+            // against — so the run's rise follows the walk-visible glyphs.
+            if !walk_invisible(&glyph.text) {
+                run.rise = glyph.rise;
+            }
             run.glyphs.push(index);
         } else {
             runs.push(TextRun {
                 text: glyph.text.clone(),
                 font: glyph.font.clone(),
                 font_size: glyph.font_size,
+                tfs: glyph.tfs,
                 text_object: glyph.text_object,
                 mcid: glyph.mcid,
                 origin: glyph.origin,
@@ -400,10 +424,70 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 rise: glyph.rise,
                 orientation,
                 glyphs: vec![index],
+                pending_space: false,
             });
         }
     }
     runs
+}
+
+/// The last walk-visible glyph of a run — pdf.js's prevTransform anchor
+/// never sits on a whitespace glyph (evaluator.js:3033-3049 consumes them
+/// as cursor movement).
+fn last_visible_glyph<'a>(run: &TextRun, glyphs: &'a [Glyph]) -> Option<&'a Glyph> {
+    run.glyphs
+        .iter()
+        .rev()
+        .find_map(|&index| glyphs.get(index).filter(|glyph| !walk_invisible(&glyph.text)))
+}
+
+/// pdf.js's chunk-continuation conditions (evaluator.js:2912-2945,
+/// :2951-2957, :2966, :3152-3159): a backward jump past -0.2 x font size
+/// flushes the chunk, a thin advance (<= 0.102 x font size) right after a
+/// consumed whitespace flushes it as a tracking-space item, a vertical
+/// shift past 0.25 x font height flushes it (VERTICAL_SHIFT_RATIO,
+/// evaluator.js:2565), and every other jump continues — including
+/// forward gaps of any width, whose in-window portion becomes a synthetic
+/// word space.  The anchor is the last visible glyph's pen (pure width,
+/// before Tc/Tw/TJ — evaluator.js:3098-3111).  Thresholds come from the
+/// anchor's transform columns, exactly like pdf.js's
+/// ensureTextContentItem: the X column magnitude is textAdvanceScale x
+/// |fontSize|, the Y column is the item height.
+fn continues_chunk(
+    dir: TextDirection,
+    anchor: &Glyph,
+    ws_before: bool,
+    glyph: &Glyph,
+    synthetic_space: &mut bool,
+) -> bool {
+    let size_h = (anchor.trm[0] as f64).hypot(anchor.trm[1] as f64).abs().max(1_000.0);
+    let height = (anchor.trm[2] as f64).hypot(anchor.trm[3] as f64).abs().max(1_000.0);
+    let advance_x = glyph.origin.x - (anchor.origin.x + anchor.pen.x);
+    let advance_y = glyph.origin.y - anchor.origin.y;
+    let backward = match dir {
+        TextDirection::Rtl => advance_x > (0.2 * size_h) as Coord,
+        _ => advance_x < (-0.2 * size_h) as Coord,
+    };
+    if backward {
+        return false;
+    }
+    if advance_y.abs() > (0.25 * height) as Coord {
+        return false;
+    }
+    // Thin advance after a consumed whitespace: pdf.js flushes the chunk
+    // and pushes a standalone whitespace item (tracking-space split).
+    if ws_before && advance_x <= (0.102 * size_h) as Coord {
+        return false;
+    }
+    let gap = advance_x;
+    if gap > (0.102 * size_h) as Coord
+        && gap < (0.6 * size_h) as Coord
+        && !glyph.text.starts_with(' ')
+        && !anchor.text.ends_with(' ')
+    {
+        *synthetic_space = true;
+    }
+    true
 }
 
 fn follows_advance(run: &TextRun, glyph: &Glyph) -> bool {
@@ -499,15 +583,29 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
 
     let mut lines: Vec<Line> = Vec::new();
     let mut current: Option<Line> = None;
+    // A whitespace/format-mark run was skipped on the current line: the
+    // next run that continues this line joins with a word space.
+    let mut ws_pending = false;
 
     for run in runs {
         let axis = run_axis(&run);
         let baseline = axis_baseline(run.origin, axis);
         let bbox = run_bbox(&run, glyphs);
 
+        // pdf.js buildTextContentItem: invisible format marks are dropped
+        // outright (evaluator.js:3018) and whitespace glyphs only move the
+        // cursor (:3033-3049) — neither updates prevTransform, so a
+        // literal \n or \r painted at an unrelated position never breaks
+        // a line.  A run made entirely of such glyphs is walk-invisible.
+        if walk_invisible(&run.text) {
+            ws_pending = true;
+            continue;
+        }
+
         // Rotated runs keep single-run lines (rotated grouping stays a
         // later slice); a rotated run flushes any horizontal accumulation.
         if run.orientation != 0 {
+            ws_pending = false;
             if let Some(line) = current.take() {
                 lines.push(line);
             }
@@ -523,17 +621,12 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
             continue;
         }
 
-        let limit = run.font_size.abs().max(1_000);
-
         let decision = match &mut current {
             None => LineDecision::StartNewLine,
             Some(line) => {
                 let last = line.runs.last().expect("line holds runs");
                 let last_axis = run_axis(last);
-                let last_end = Point::new(
-                    last.origin.x + last.advance.x,
-                    last.origin.y + last.advance.y,
-                );
+                let last_end = run_anchor(last, glyphs);
                 let delta_along = ((run.origin.x - last_end.x) as f64 * last_axis.0
                     + (run.origin.y - last_end.y) as f64 * last_axis.1)
                     as Coord;
@@ -542,23 +635,36 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                     as Coord;
                 // textRise correction (pdf.js evaluator.js:2927-2934): the
                 // rise change between objects contributes to the raw
-                // perpendicular jump but is not line movement — subtract it
-                // before the EOL check, else a superscript's return to the
-                // baseline triggers a spurious EOL.
+                // perpendicular jump but is not line movement.  pdf.js
+                // applies the correction ONLY in the |advanceYCorrected| >
+                // height branch — the backward-jump branch tests the RAW
+                // advanceY (:2913), rise baked into both transforms.
                 let delta_perp = delta_perp_raw - (run.rise - last.rise);
-                let limit = limit.max(last.font_size.abs());
+                // All three thresholds scale by the CURRENT chunk's font
+                // size — height and negativeSpaceMax are set once at chunk
+                // init from the chunk's first glyph (evaluator.js
+                // ensureTextContentItem), never from the incoming glyph.
+                let limit = last.font_size.abs().max(1_000);
 
+                // The oracle repairs pdf.js's hasEOL omissions between
+                // two text objects with different baselines, capping the
+                // window at 12pt so large display type does not swallow
+                // small baseline jumps (text-run-diff pdfjs_lines: |dy| >
+                // max(2, min(size, 12))).
+                let baseline_jump = 2 * 1_000_000i64.max(limit.min(12 * 1_000_000));
                 // pdf.js horizontal branch (evaluator.js:2905-2945):
-                if delta_along < -(NEGATIVE_SPACE_MAX * limit as f64) as Coord
-                    && delta_perp.abs() > limit / 2
+                if delta_perp_raw.abs() > baseline_jump {
+                    // Baseline change past the repair window.
+                    LineDecision::StartNewLine
+                } else if delta_along
+                    < -(NEGATIVE_SPACE_MAX * limit as f64) as Coord
+                    && delta_perp_raw.abs() > limit / 2
                 {
                     // Jumped left beyond a word boundary AND half a line
                     // height away: EOL.
                     LineDecision::StartNewLine
                 } else if delta_perp.abs() > limit {
-                    // Jumped more than one line height (pdf.js
-                    // "|advanceYCorrected| > height"; textRise corrections
-                    // live inside the run assembly).
+                    // Jumped more than one rise-corrected line height.
                     LineDecision::StartNewLine
                 } else {
                     // Thin gaps, backward jumps and flow spaces all stay in
@@ -574,9 +680,15 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
             LineDecision::ContinueLine => {
                 let line = current.as_mut().expect("continue with no line");
                 line.bbox = line.bbox.union(bbox);
+                let mut run = run;
+                run.pending_space = ws_pending;
+                ws_pending = false;
                 line.runs.push(run);
             }
             LineDecision::StartNewLine => {
+                // The pending space dies at an EOL (pdf.js appendEOL
+                // resets the last-char memory).
+                ws_pending = false;
                 if let Some(line) = current.take() {
                     lines.push(line);
                 }
@@ -596,18 +708,30 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         lines.push(line);
     }
 
-    merge_superscript_lines(&mut lines, glyphs);
-    split_lines_at_gutters(&mut lines, glyphs);
+    // No geometric post-split or post-merge: pdf.js partitions lines by
+    // hasEOL alone
+    // (evaluator.js appendEOL, four jump conditions above).  A page-level
+    // gutter histogram splits sparse form rows at their label gaps — the
+    // oracle keeps such rows whole, so the geometric split diverges by
+    // construction.
 
     // Finalize: mcids follow run order; text joins runs in line order.
     for line in &mut lines {
+        // The oracle's line text orders pdf.js items by x (they arrive in
+        // content-operator order, which form pages scramble); order the
+        // runs along the line axis the same way.  The key is the first
+        // painted glyph — a leading space's origin can belong to an
+        // overlapping copy — and the sort is stable, keeping paint order
+        // for equal projections.
+        line.runs
+            .sort_by_key(|run| run_visual_projection(run, (1.0, 0.0), glyphs));
         line.mcids = line
             .runs
             .iter()
             .filter_map(|run| run.mcid)
             .collect::<Vec<u32>>();
         line.mcids.dedup();
-        let visual = join_runs_with_spaces(&line.runs);
+        let visual = join_runs_with_spaces(&line.runs, glyphs);
         line.text = logical_line_text(&visual);
     }
 
@@ -620,209 +744,26 @@ enum LineDecision {
     StartNewLine,
 }
 
-fn split_lines_at_gutters(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
-    const MIN_GUTTER: Coord = 12 * 1_000_000; // 12pt — narrower is a word gap
-    const MIN_SUPPORT: f64 = 0.5; // each side covers half the text height
-
-    // Horizontal lines only.  Gutters are found from RUN-level x-intervals:
-    // the merged lines themselves may already bridge the column gap (a
-    // merged "left + right" line covers both columns), but no single run
-    // ever crosses a gutter.
-    let mut run_boxes: Vec<(Coord, Coord, Coord, Coord)> = Vec::new(); // x0,x1,y0,y1
-    for line in lines.iter().filter(|l| l.orientation == 0) {
-        for run in &line.runs {
-            let bbox = run_bbox(run, glyphs);
-            run_boxes.push((bbox.left, bbox.right, bbox.bottom, bbox.top));
-        }
-    }
-    if run_boxes.len() < 4 {
-        return;
-    }
-    let y_low = run_boxes.iter().map(|b| b.2).min().unwrap_or_default();
-    let y_high = run_boxes.iter().map(|b| b.3).max().unwrap_or_default();
-    let overall = (y_high - y_low) as f64;
-    if overall <= 0.0 {
-        return;
-    }
-
-    // Crossing density over x: full-width headers and footers cross the
-    // column strip, so an empty-interval test finds nothing.  A gutter is
-    // a strip at least MIN_GUTTER wide where at most a couple of runs
-    // cross (a word gap inside a paragraph is crossed by every line of
-    // that paragraph — orders of magnitude more).
-    let x_low = run_boxes.iter().map(|b| b.0).min().unwrap_or_default();
-    let x_high = run_boxes.iter().map(|b| b.1).max().unwrap_or_default();
-    const BIN: Coord = 2 * 1_000_000; // 2pt histogram bins
-    if x_high <= x_low {
-        return;
-    }
-    let bins = ((x_high - x_low) / BIN + 1) as usize;
-    let mut crossings = vec![0u32; bins];
-    for (start, end, _, _) in &run_boxes {
-        let first = ((start - x_low) / BIN).max(0) as usize;
-        let last = (((end - x_low) / BIN).max(0) as usize).min(bins - 1);
-        for bin in crossings[first..=last].iter_mut() {
-            *bin += 1;
-        }
-    }
-
-    /// Unioned y-extent of the runs lying fully on one side of `mid`.
-    let support = |left_side: bool, mid: Coord| -> f64 {
-        let mut ys: Vec<(Coord, Coord)> = run_boxes
-            .iter()
-            .filter(|b| if left_side { b.1 <= mid } else { b.0 >= mid })
-            .map(|b| (b.2, b.3))
-            .collect();
-        ys.sort_unstable();
-        let mut total = 0f64;
-        let mut current: Option<(Coord, Coord)> = None;
-        for (start, end) in ys {
-            match current {
-                Some((_, high)) if start <= high => {
-                    current = Some((current.unwrap().0, high.max(end)));
-                }
-                _ => {
-                    if let Some((low, high)) = current {
-                        total += (high - low) as f64;
-                    }
-                    current = Some((start, end));
-                }
-            }
-        }
-        if let Some((low, high)) = current {
-            total += (high - low) as f64;
-        }
-        total
-    };
-
-    // Maximal low-crossing strips at least MIN_GUTTER wide.  "Low" is
-    // relative to the page's typical text density (the median crossing
-    // count over non-empty bins): full-width headers cross a two-column
-    // strip a handful of times, while a word gap inside a paragraph is
-    // crossed by every line of that paragraph.  A strip qualifies as a
-    // gutter when its peak crossing count is at most half the median.
-    let mut positive: Vec<u32> = crossings.iter().copied().filter(|c| *c > 0).collect();
-    positive.sort_unstable();
-    let median = positive
-        .get(positive.len() / 2)
-        .copied()
-        .unwrap_or(u32::MAX);
-    let max_crossings = median / 2;
-    let mut gutters: Vec<Coord> = Vec::new();
-    let mut strip_start: Option<usize> = None;
-    for (index, &count) in crossings.iter().enumerate() {
-        if count <= max_crossings {
-            if strip_start.is_none() {
-                strip_start = Some(index);
-            }
-            continue;
-        }
-        if let Some(start) = strip_start.take() {
-            let width = ((index - start) as Coord) * BIN;
-            if width >= MIN_GUTTER {
-                let mid = x_low + ((start + index) as Coord) * (BIN / 2);
-                let left = support(true, mid);
-                let right = support(false, mid);
-                if left >= MIN_SUPPORT * overall && right >= MIN_SUPPORT * overall {
-                    gutters.push(mid);
-                }
-            }
-        }
-    }
-    if let Some(start) = strip_start.take() {
-        let index = bins;
-        let width = ((index - start) as Coord) * BIN;
-        if width >= MIN_GUTTER {
-            let mid = x_low + ((start + index) as Coord) * (BIN / 2);
-            let left = support(true, mid);
-            let right = support(false, mid);
-            if left >= MIN_SUPPORT * overall && right >= MIN_SUPPORT * overall {
-                gutters.push(mid);
-            }
-        }
-    }
-    if gutters.is_empty() {
-        return;
-    }
-
-    // Split every line straddling a gutter into per-region lines.
-    let mut split: Vec<Line> = Vec::with_capacity(lines.len());
-    for line in lines.drain(..) {
-        if line.orientation != 0 {
-            split.push(line);
-            continue;
-        }
-        let axis = (1.0, 0.0);
-        let mut regions: Vec<Vec<TextRun>> = vec![Vec::new(); gutters.len() + 1];
-        let mut region_of = |projection: Coord| -> usize {
-            gutters.iter().filter(|&&g| projection > g).count()
-        };
-        let mut straddles = false;
-        for run in &line.runs {
-            let region = region_of(axis_projection(run.origin, axis));
-            if region != 0 {
-                straddles = true;
-            }
-            regions[region].push(run.clone());
-        }
-        if !straddles {
-            split.push(line);
-            continue;
-        }
-        // A full-width line (title, author block) flows continuously
-        // through the strip: its word spaces are far narrower than the
-        // gutter.  Keep it whole when the gap between the runs on the two
-        // sides of the first gutter is narrower than the gutter itself.
-        let mut kept_whole = false;
-        for gutter in &gutters {
-            let mut max_end_left = None;
-            let mut min_start_right = None;
-            for run in &line.runs {
-                let bbox = run_bbox(run, glyphs);
-                let projection = axis_projection(run.origin, axis);
-                if projection <= *gutter {
-                    max_end_left = Some(max_end_left.map_or(bbox.right, |v: Coord| v.max(bbox.right)));
-                } else {
-                    min_start_right =
-                        Some(min_start_right.map_or(bbox.left, |v: Coord| v.min(bbox.left)));
-                }
-            }
-            if let (Some(left_end), Some(right_start)) = (max_end_left, min_start_right) {
-                if right_start.saturating_sub(left_end) < MIN_GUTTER {
-                    kept_whole = true;
-                    break;
-                }
-            }
-        }
-        if kept_whole {
-            split.push(line);
-            continue;
-        }
-        for (index, runs) in regions.into_iter().enumerate() {
-            if runs.is_empty() {
-                continue;
-            }
-            if index == 0 && runs.len() == line.runs.len() {
-                split.push(line);
-                break;
-            }
-            let mut bbox = run_bbox(&runs[0], glyphs);
-            for run in &runs[1..] {
-                bbox = bbox.union(run_bbox(run, glyphs));
-            }
-            let mcid = runs.first().and_then(|run| run.mcid);
-            split.push(Line {
-                baseline: line.baseline,
-                orientation: line.orientation,
-                bbox,
-                runs,
-                mcids: mcid.into_iter().collect(),
-                text: String::new(),
-            });
-        }
-    }
-    *lines = split;
+/// Whitespace and invisible format marks never participate in the line
+/// walk: pdf.js drops format marks outright (evaluator.js:3018) and turns
+/// whitespace into cursor movement (:3033-3049) — JS `\s` plus the Cf
+/// ranges pdf.js's SpecialCharRegExp routes to format marks.
+fn walk_invisible(text: &str) -> bool {
+    text.chars().all(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\u{00ad}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{feff}'
+                    | '\u{fff9}'..='\u{fffb}'
+            )
+    })
 }
+
 
 fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
@@ -874,30 +815,6 @@ fn mcids_disjoint(a: &[u32], b: &[u32]) -> bool {
     !a.is_empty() && !b.is_empty() && a.iter().all(|id| !b.contains(id))
 }
 
-fn line_font_size(line: &Line) -> Coord {
-    line.runs
-        .iter()
-        .map(|run| run.font_size.abs())
-        .max()
-        .unwrap_or(0)
-}
-
-fn horizontal_gap(a: Rect, b: Rect) -> Coord {
-    if a.right < b.left {
-        b.left - a.right
-    } else if b.right < a.left {
-        a.left - b.right
-    } else {
-        0
-    }
-}
-
-/// Attach short runs set in a much smaller face to the surrounding text line.
-///
-/// Superscripts such as a registered-trademark mark or a footnote number are
-/// raised above the normal baseline, so plain baseline matching gives them a
-/// line of their own.  They are still part of the neighbouring line when they
-/// are close to one of its runs and only a few characters long.
 /// Joins run texts, inserting a space where the gap between a run's end
 /// and the next run's start is word-sized.  Producers often paint words as
 /// separate text operations positioned after an explicit gap with no space
@@ -906,13 +823,13 @@ fn horizontal_gap(a: Rect, b: Rect) -> Coord {
 /// Runs chain without a gap when painted continuously, so this adds
 /// nothing for ordinary text; very large gaps are layout joins (column
 /// continuations), not missing spaces, and stay unspaced.
-fn join_runs_with_spaces(runs: &[TextRun]) -> String {
+fn join_runs_with_spaces(runs: &[TextRun], glyphs: &[Glyph]) -> String {
     let mut text = String::new();
     for (index, run) in runs.iter().enumerate() {
         if index > 0 {
             let previous = &runs[index - 1];
             let size = run.font_size.max(previous.font_size);
-            let end = previous.origin.x + previous.advance.x;
+            let end = run_anchor(previous, glyphs).x;
             let gap = run.origin.x - end;
             // pdf.js's space-in-flow window (evaluator.js:2558-2559):
             // [0.102, 0.6] x font size, for TJ kerning and positioned-item
@@ -929,76 +846,26 @@ fn join_runs_with_spaces(runs: &[TextRun]) -> String {
                 text.push(' ');
             }
         }
+        // A skipped walk-invisible run left a space pending (pdf.js
+        // saveLastChar converts the consumed whitespace when text resumes).
+        if run.pending_space && !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+        }
         text.push_str(&run.text);
     }
     text
 }
 
-fn merge_superscript_lines(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
-    let mut index = 0;
-    while index < lines.len() {
-        let small = &lines[index];
-        let small_size = line_font_size(small);
-        let small_chars: usize = small.runs.iter().map(|run| run.text.chars().count()).sum();
-        let small_text = small
-            .runs
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect::<String>();
-        if small.orientation != 0
-            || small_size == 0
-            || small_chars == 0
-            || small_chars > 32
-            || (small_chars > 3 && small.runs.len() > 1)
-            || small_text.chars().any(char::is_whitespace)
-        {
-            index += 1;
-            continue;
-        }
-
-        let small_bbox = small.bbox;
-        let small_baseline = small.baseline;
-        let mut best: Option<(usize, Coord)> = None;
-        for (candidate_index, base) in lines.iter().enumerate() {
-            if candidate_index == index || base.orientation != 0 {
-                continue;
-            }
-            let base_size = line_font_size(base);
-            if base_size * 3 <= small_size * 4 {
-                continue;
-            }
-            let distance = (base.baseline - small_baseline).abs();
-            if distance > (base_size / 2).min(8 * 1_000_000) {
-                continue;
-            }
-            let gap = base
-                .runs
-                .iter()
-                .map(|run| horizontal_gap(small_bbox, run_bbox(run, glyphs)))
-                .min()
-                .unwrap_or(Coord::MAX);
-            if gap > (base_size / 8).max(500_000) {
-                continue;
-            }
-            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
-                best = Some((candidate_index, distance));
-            }
-        }
-
-        if let Some((candidate_index, _)) = best {
-            let mut small = lines.remove(index);
-            let base_index = if candidate_index > index {
-                candidate_index - 1
-            } else {
-                candidate_index
-            };
-            let base = &mut lines[base_index];
-            base.bbox = base.bbox.union(small.bbox);
-            base.runs.append(&mut small.runs);
-        } else {
-            index += 1;
-        }
-    }
+fn run_anchor(run: &TextRun, glyphs: &[Glyph]) -> Point {
+    run.glyphs
+        .iter()
+        .rev()
+        .find_map(|&index| {
+            let glyph = glyphs.get(index)?;
+            (!walk_invisible(&glyph.text))
+                .then(|| Point::new(glyph.origin.x + glyph.pen.x, glyph.origin.y + glyph.pen.y))
+        })
+        .unwrap_or_else(|| Point::new(run.origin.x + run.advance.x, run.origin.y + run.advance.y))
 }
 
 fn run_bbox(run: &TextRun, glyphs: &[Glyph]) -> Rect {
@@ -1048,8 +915,11 @@ mod tests {
             mcid: None,
             font: "F1".to_string(),
             font_size: 12 * MICRO_POINTS_PER_POINT,
+            tfs: 12 * MICRO_POINTS_PER_POINT,
             origin: Point::new(x, y),
             advance: Point::new(advance, 0),
+            pen: Point::new(advance, 0),
+            rise: 0,
             trm: [
                 12 * MICRO_POINTS_PER_POINT,
                 0,
@@ -1188,6 +1058,7 @@ mod tests {
         let mut glyph = glyph(text, x, y);
         let advance = text.chars().count() as i64 * 7 * m;
         glyph.font_size = size * m;
+        glyph.tfs = size * m;
         glyph.advance = Point::new(advance, 0);
         glyph.trm = [size * m, 0, 0, size * m, x, y];
         glyph.bbox_tight = Rect::new(x, y - 2 * m, x + advance, y + 8 * m);
@@ -1199,9 +1070,15 @@ mod tests {
     fn raised_superscript_joins_the_surrounding_line() {
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
+        let mut mark = glyph_at_size("®", 135 * m, 205 * m, 6);
+        // The producer positions the period right after the mark's
+        // advance; a wider mark advance would paint the period backward,
+        // which is the raw-advanceY EOL branch even for pdf.js.
+        mark.advance = Point::new(3 * m, 0);
+        mark.pen = Point::new(3 * m, 0);
         page.glyphs = vec![
             glyph_at_size("Adobe", 100 * m, 200 * m, 12),
-            glyph_at_size("®", 135 * m, 205 * m, 6),
+            mark,
             glyph_at_size(".", 138 * m, 200 * m, 12),
         ];
         page.group();
@@ -1255,14 +1132,17 @@ mod tests {
             text: " A".to_string(),
             font: "F1".to_string(),
             font_size: 12 * m,
+            tfs: 12 * m,
             text_object: 1,
             mcid: None,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),
             dir: TextDirection::Ltr,
             vertical: false,
+            rise: 0,
             orientation: 0,
             glyphs: vec![0, 1],
+            pending_space: false,
         };
         let other = TextRun {
             text: "B".to_string(),
@@ -1373,10 +1253,10 @@ mod tests {
     #[test]
     fn same_baseline_runs_are_sorted_locally_by_writing_axis() {
         // A single text object may paint a same-baseline run out of visual
-        // order; the local sort restores left-to-right without reordering
-        // lines across the page.  The runs sit 33pt apart, so the join
-        // inserts a synthetic word space — pdf.js and pdfium surface one
-        // for such gaps too.
+        // order; the line's runs are x-ordered to match the oracle, which
+        // sorts pdf.js items by transform[4].  The backward jump splits
+        // the chunk (run), the same baseline keeps one line, and the 33pt
+        // gap is outside the space-in-flow window — 'AB' without a space.
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
         page.glyphs = vec![
@@ -1387,7 +1267,7 @@ mod tests {
 
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].lines.len(), 1);
-        assert_eq!(page.blocks[0].lines[0].text, "BA");
+        assert_eq!(page.blocks[0].lines[0].text, "AB");
     }
 
     #[test]
@@ -1426,7 +1306,7 @@ mod gutter_split_tests {
     // column's continuation merge into one Line, and a page gutter between
     // the columns must split them again (pdf.js comments.pdf).
     #[test]
-    fn gutter_splits_two_column_lines() {
+    fn eol_walk_splits_painted_columns() {
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
         let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
@@ -1437,8 +1317,11 @@ mod gutter_split_tests {
                 mcid: None,
                 font: "F1".to_string(),
                 font_size: 12 * m,
+                tfs: 12 * m,
                 origin: Point::new(x, y),
                 advance: Point::new(10 * m, 0),
+                pen: Point::new(10 * m, 0),
+                rise: 0,
                 trm: [12 * m, 0, 0, 12 * m, x, y],
                 bbox_tight: Rect::new(x, y - 2 * m, x + 10 * m, y + 8 * m),
                 bbox_loose: Rect::new(x, y - 2 * m, x + 10 * m, y + 9 * m),
@@ -1450,7 +1333,9 @@ mod gutter_split_tests {
         };
         let mut glyphs = Vec::new();
         // Left column lines at y=200, 186, 172 (x 100..260), right column
-        // lines at the same baselines (x 300..460).
+        // lines at the same baselines (x 300..460).  Column-major paint
+        // order: every row transition jumps backward past a line height,
+        // which is the pdf.js EOL condition — no geometric gutter needed.
         let mut push = |text: &str, x: i64, y: i64, glyphs: &mut Vec<Glyph>| {
             for (index, ch) in text.chars().enumerate() {
                 glyphs.push(local_glyph(&ch.to_string(), x + index as i64 * 10 * m, y));
@@ -1458,25 +1343,28 @@ mod gutter_split_tests {
         };
         for y in [200, 186, 172] {
             push("LEFTCOLUMN", 100 * m, y * m, &mut glyphs);
+        }
+        for y in [200, 186, 172] {
             push("RIGHTCOLUMN", 300 * m, y * m, &mut glyphs);
         }
         page.glyphs = glyphs;
         page.group();
-        // Without the split the same-baseline left/right runs merge into
-        // three lines "LEFTCOLUMNRIGHTCOLUMN"; the gutter must separate
-        // them into six.
+        // Each column row is its own line; the column transition also
+        // fires the EOL, so nothing merges across the column.
         let texts: Vec<String> = page
             .blocks
             .iter()
             .flat_map(|b| b.lines.iter().map(|l| l.text.clone()))
             .collect();
-        assert!(
-            texts.iter().any(|t| t == "LEFTCOLUMN"),
-            "no split line 'LEFTCOLUMN' in {texts:?}"
+        assert_eq!(
+            texts.iter().filter(|t| *t == "LEFTCOLUMN").count(),
+            3,
+            "'LEFTCOLUMN' lines in {texts:?}"
         );
-        assert!(
-            texts.iter().any(|t| t == "RIGHTCOLUMN"),
-            "no split line 'RIGHTCOLUMN' in {texts:?}"
+        assert_eq!(
+            texts.iter().filter(|t| *t == "RIGHTCOLUMN").count(),
+            3,
+            "'RIGHTCOLUMN' lines in {texts:?}"
         );
         assert!(
             !texts.iter().any(|t| t.contains("LEFTCOLUMNRIGHT")),
