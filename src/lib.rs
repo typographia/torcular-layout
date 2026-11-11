@@ -178,6 +178,10 @@ pub struct Glyph {
     pub render_mode: u8,
     pub dir: TextDirection,
     pub vertical: bool,
+    /// Text rise (Ts) in device micro-points, excluded from the
+    /// perpendicular line-jump delta (pdf.js evaluator.js:2927-2934).
+    #[serde(default, skip_serializing)]
+    pub rise: Coord,
     pub flags: GlyphFlags,
 }
 
@@ -196,6 +200,7 @@ pub struct TextRun {
     pub advance: Point,
     pub dir: TextDirection,
     pub vertical: bool,
+    pub rise: Coord,
     /// Text-axis angle in degrees: 0 = left-to-right, 90 = bottom-to-top,
     /// 180 = right-to-left, 270 = top-to-bottom.  Vertical writing mode is
     /// normalised to 90 so a vertical line has one consistent axis.
@@ -392,6 +397,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 advance: glyph.advance,
                 dir: glyph.dir,
                 vertical: glyph.vertical,
+                rise: glyph.rise,
                 orientation,
                 glyphs: vec![index],
             });
@@ -532,9 +538,15 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 let delta_along = ((run.origin.x - last_end.x) as f64 * last_axis.0
                     + (run.origin.y - last_end.y) as f64 * last_axis.1)
                     as Coord;
-                let delta_perp = ((run.origin.x - last.origin.x) as f64 * (-last_axis.1)
+                let delta_perp_raw = ((run.origin.x - last.origin.x) as f64 * (-last_axis.1)
                     + (run.origin.y - last.origin.y) as f64 * last_axis.0)
                     as Coord;
+                // textRise correction (pdf.js evaluator.js:2927-2934): the
+                // rise change between objects contributes to the raw
+                // perpendicular jump but is not line movement — subtract it
+                // before the EOL check, else a superscript's return to the
+                // baseline triggers a spurious EOL.
+                let delta_perp = delta_perp_raw - (run.rise - last.rise);
                 let limit = limit.max(last.font_size.abs());
 
                 // pdf.js horizontal branch (evaluator.js:2905-2945):
