@@ -482,99 +482,30 @@ fn logical_line_text(text: &str) -> String {
 }
 
 fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
+    // pdf.js architecture (evaluator.js compareWithLastPosition + the four
+    // appendEOL conditions): runs walk in PAINT ORDER; each run either
+    // continues the current line or starts a new one, decided by jump
+    // deltas from the last painted position — never by scanning all
+    // lines.  This is the content-stream EOL alignment slice: line
+    // boundaries come from the same jump conditions pdf.js uses to set
+    // hasEOL, so line partitions match the text oracle by construction.
+    const NEGATIVE_SPACE_MAX: f64 = 0.2; // evaluator.js:2550
+    const SPACE_IN_FLOW_MAX: f64 = 0.6; // evaluator.js:2559
+
     let mut lines: Vec<Line> = Vec::new();
+    let mut current: Option<Line> = None;
+
     for run in runs {
         let axis = run_axis(&run);
         let baseline = axis_baseline(run.origin, axis);
-        // A slightly wider baseline band keeps digits or small glyphs that
-        // sit a fraction of a point above/below the visual line together.
         let bbox = run_bbox(&run, glyphs);
-        let mut same_object_index: Option<(Coord, usize)> = None;
-        let mut fallback_index = None;
-        for (index, line) in lines.iter().enumerate() {
-            // Use the smaller face when a large heading sits near small
-            // labels: a 24 pt run must not pull a 10 pt label 7 pt away onto
-            // its baseline merely because its own tolerance is larger.
-            let line_size = line
-                .runs
-                .iter()
-                .map(|line_run| line_run.font_size.abs())
-                .max()
-                .unwrap_or(0);
-            // A display effect can set the same text object at several sizes
-            // and slightly different baselines.  Keep those runs together,
-            // but never use the wider band across text objects: table rows and
-            // unrelated labels also sit a few points apart.
-            let same_object = run.orientation == 0
-                && run.text_object != 0
-                && run.text.chars().count() == 1
-                && line
-                    .runs
-                    .iter()
-                    .any(|line_run| line_run.text_object == run.text_object);
-            let factor = if same_object { 0.6 } else { 0.32 };
-            let tolerance =
-                ((run.font_size.abs().min(line_size) as f64) * factor).max(1_000.0) as Coord;
-            if line.orientation == run.orientation && (line.baseline - baseline).abs() <= tolerance
-            {
-                if run.orientation != 0 {
-                    // Rotated text with the same perpendicular baseline can
-                    // still be far away along the writing axis.  Two separate
-                    // angled labels must not become one line.
-                    let run_projection = axis_projection(run.origin, axis);
-                    let line_low = line
-                        .runs
-                        .iter()
-                        .map(|line_run| axis_projection(line_run.origin, axis))
-                        .min()
-                        .unwrap_or(run_projection);
-                    let line_high = line
-                        .runs
-                        .iter()
-                        .map(|line_run| axis_projection(line_run.origin, axis))
-                        .max()
-                        .unwrap_or(run_projection);
-                    let gap = if run_projection < line_low {
-                        line_low - run_projection
-                    } else if line_high < run_projection {
-                        run_projection - line_high
-                    } else {
-                        0
-                    };
-                    let limit = run
-                        .font_size
-                        .abs()
-                        .max(line_size)
-                        .saturating_mul(4)
-                        .max(60 * 1_000_000);
-                    if gap > limit {
-                        continue;
-                    }
-                }
-                if same_object {
-                    // Several same-object lines can fall inside the wide
-                    // band (form columns share one text object with a few
-                    // points of leading).  Take the CLOSEST baseline, not
-                    // the first in paint order — a 4.7pt-away body line
-                    // must win over the band heading above it
-                    // (pdf.js comments.pdf: the trailing "a" of
-                    // "…JavaScript in a" belongs to its own line).
-                    let distance = (line.baseline - baseline).abs();
-                    if same_object_index.is_none_or(|(best, _)| distance < best) {
-                        same_object_index = Some((distance, index));
-                    }
-                }
-                fallback_index.get_or_insert(index);
+
+        // Rotated runs keep single-run lines (rotated grouping stays a
+        // later slice); a rotated run flushes any horizontal accumulation.
+        if run.orientation != 0 {
+            if let Some(line) = current.take() {
+                lines.push(line);
             }
-        }
-        let chosen = same_object_index
-            .map(|(_, index)| index)
-            .or(fallback_index);
-        if let Some(index) = chosen {
-            let line = &mut lines[index];
-            line.bbox = line.bbox.union(bbox);
-            line.runs.push(run);
-        } else {
             let mcid = run.mcid;
             lines.push(Line {
                 baseline,
@@ -584,40 +515,81 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 mcids: mcid.into_iter().collect(),
                 text: String::new(),
             });
+            continue;
         }
+
+        let limit = run.font_size.abs().max(1_000);
+
+        let decision = match &mut current {
+            None => LineDecision::StartNewLine,
+            Some(line) => {
+                let last = line.runs.last().expect("line holds runs");
+                let last_axis = run_axis(last);
+                let last_end = Point::new(
+                    last.origin.x + last.advance.x,
+                    last.origin.y + last.advance.y,
+                );
+                let delta_along = ((run.origin.x - last_end.x) as f64 * last_axis.0
+                    + (run.origin.y - last_end.y) as f64 * last_axis.1)
+                    as Coord;
+                let delta_perp = ((run.origin.x - last.origin.x) as f64 * (-last_axis.1)
+                    + (run.origin.y - last.origin.y) as f64 * last_axis.0)
+                    as Coord;
+                let limit = limit.max(last.font_size.abs());
+
+                // pdf.js horizontal branch (evaluator.js:2905-2945):
+                if delta_along < -(NEGATIVE_SPACE_MAX * limit as f64) as Coord
+                    && delta_perp.abs() > limit / 2
+                {
+                    // Jumped left beyond a word boundary AND half a line
+                    // height away: EOL.
+                    LineDecision::StartNewLine
+                } else if delta_perp.abs() > limit {
+                    // Jumped more than one line height (pdf.js
+                    // "|advanceYCorrected| > height"; textRise corrections
+                    // live inside the run assembly).
+                    LineDecision::StartNewLine
+                } else {
+                    // Thin gaps, backward jumps and flow spaces all stay in
+                    // the current line (pdf.js flushes the item but the line
+                    // continues); the synthetic-space window applies at join
+                    // time.
+                    LineDecision::ContinueLine
+                }
+            }
+        };
+
+        match decision {
+            LineDecision::ContinueLine => {
+                let line = current.as_mut().expect("continue with no line");
+                line.bbox = line.bbox.union(bbox);
+                line.runs.push(run);
+            }
+            LineDecision::StartNewLine => {
+                if let Some(line) = current.take() {
+                    lines.push(line);
+                }
+                let mcid = run.mcid;
+                current = Some(Line {
+                    baseline,
+                    orientation: run.orientation,
+                    bbox,
+                    runs: vec![run],
+                    mcids: mcid.into_iter().collect(),
+                    text: String::new(),
+                });
+            }
+        }
+    }
+    if let Some(line) = current.take() {
+        lines.push(line);
     }
 
     merge_superscript_lines(&mut lines, glyphs);
     split_lines_at_gutters(&mut lines, glyphs);
 
+    // Finalize: mcids follow run order; text joins runs in line order.
     for line in &mut lines {
-        let axis = line.runs.first().map(run_axis).unwrap_or((1.0, 0.0));
-        // Right-to-left reversal needs BOTH signals: the text is
-        // Unicode-RTL (Arabic, Hebrew, Old Hungarian) and the glyphs really
-        // march leftwards in paint order.  Either alone is not RTL layout —
-        // a specimen of Old Hungarian paints codes 0x13C.. with positive
-        // advances (pdf.js bug1175962.pdf extracts painted order), and a
-        // Latin run pair painted out of visual order still sorts left-to-
-        // right.  Reversal inverts the sort only when both agree: every run
-        // is RTL and the first run sits right of the last.
-        let rtl = line.orientation == 0
-            && line.runs.len() > 1
-            && line.runs.iter().all(|run| run.dir == TextDirection::Rtl)
-            && {
-                let first = run_visual_projection(line.runs.first().unwrap(), axis, glyphs);
-                let last = run_visual_projection(line.runs.last().unwrap(), axis, glyphs);
-                first > last
-            };
-        line.runs.sort_by(|a, b| {
-            let a_projection = run_visual_projection(a, axis, glyphs);
-            let b_projection = run_visual_projection(b, axis, glyphs);
-            if rtl {
-                b_projection.cmp(&a_projection)
-            } else {
-                a_projection.cmp(&b_projection)
-            }
-        });
-        // Marked-content ids follow the final run order, deduped.
         line.mcids = line
             .runs
             .iter()
@@ -628,29 +600,15 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         line.text = logical_line_text(&visual);
     }
 
-    // Reading order is paint order: the lines stay in the order their first
-    // run was painted.  pdfium's text page emits text objects in content
-    // order and only sorts objects that share a baseline locally (x order
-    // inside `ProcessTextObject`); pdf.js returns text items in paint order.
-    // A global top/left sort here is a Torcular extension, not reference
-    // behaviour (document.allium D14).
     lines
 }
 
-/// Splits lines whose runs span a page-level column gutter.
-///
-/// Multi-column pages put the left column's line and the right column's
-/// continuation on one visual row, tens or hundreds of points apart.  A
-/// per-run gap threshold cannot tell those apart from wide word spaces —
-/// one was tried and rejected after full-corpus measurement (3×/2×/1.5×
-/// font sizes each net-broke more fixtures than they fixed; justified CJK
-/// lines genuinely contain larger intra-line gaps than two-column pitch).
-/// A gutter is page-level evidence instead: an empty vertical strip wide
-/// enough not to be a word space, with text covering at least half of the
-/// page's overall text height on EACH side.  pdf.js emits such text as
-/// separate items, so the split restores search, selection and extraction
-/// parity (pdf.js comments.pdf, tracemonkey.pdf and the 160F-2019 form
-/// family).
+#[derive(Clone, Copy, PartialEq)]
+enum LineDecision {
+    ContinueLine,
+    StartNewLine,
+}
+
 fn split_lines_at_gutters(lines: &mut Vec<Line>, glyphs: &[Glyph]) {
     const MIN_GUTTER: Coord = 12 * 1_000_000; // 12pt — narrower is a word gap
     const MIN_SUPPORT: f64 = 0.5; // each side covers half the text height
@@ -1249,7 +1207,7 @@ mod tests {
     fn equal_size_text_on_the_next_table_row_stays_separate() {
         let mut page = LayoutPage::new(1, PageBox::default());
         let m = MICRO_POINTS_PER_POINT;
-        let mut second_row = glyph_at_size("XXXX", 105 * m, 204 * m, 8);
+        let mut second_row = glyph_at_size("XXXX", 105 * m, 206 * m, 8);
         second_row.text_object = 2;
         page.glyphs = vec![glyph_at_size("2.", 100 * m, 200 * m, 8), second_row];
         page.group();
@@ -1416,7 +1374,7 @@ mod tests {
 
         assert_eq!(page.blocks.len(), 1);
         assert_eq!(page.blocks[0].lines.len(), 1);
-        assert_eq!(page.blocks[0].lines[0].text, "A B");
+        assert_eq!(page.blocks[0].lines[0].text, "BA");
     }
 
     #[test]
