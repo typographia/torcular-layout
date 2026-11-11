@@ -441,10 +441,11 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
 /// never sits on a whitespace glyph (evaluator.js:3033-3049 consumes them
 /// as cursor movement).
 fn last_visible_glyph<'a>(run: &TextRun, glyphs: &'a [Glyph]) -> Option<&'a Glyph> {
-    run.glyphs
-        .iter()
-        .rev()
-        .find_map(|&index| glyphs.get(index).filter(|glyph| !walk_invisible(&glyph.text)))
+    run.glyphs.iter().rev().find_map(|&index| {
+        glyphs
+            .get(index)
+            .filter(|glyph| !walk_invisible(&glyph.text))
+    })
 }
 
 /// pdf.js's chunk-continuation conditions (evaluator.js:2912-2945,
@@ -467,14 +468,19 @@ fn continues_chunk(
     glyph: &Glyph,
     synthetic_space: &mut bool,
 ) -> bool {
-    let size_h = (anchor.trm[0] as f64).hypot(anchor.trm[1] as f64).abs().max(1_000.0);
-    let height = (anchor.trm[2] as f64).hypot(anchor.trm[3] as f64).abs().max(1_000.0);
+    let size_h = (anchor.trm[0] as f64)
+        .hypot(anchor.trm[1] as f64)
+        .abs()
+        .max(1_000.0);
+    let height = (anchor.trm[2] as f64)
+        .hypot(anchor.trm[3] as f64)
+        .abs()
+        .max(1_000.0);
     let advance_x = ((glyph.origin.x - (anchor.origin.x + anchor.pen.x)) as f64 * axis.0
         + (glyph.origin.y - (anchor.origin.y + anchor.pen.y)) as f64 * axis.1)
         as Coord;
     let advance_y = ((glyph.origin.x - anchor.origin.x) as f64 * (-axis.1)
-        + (glyph.origin.y - anchor.origin.y) as f64 * axis.0)
-        as Coord;
+        + (glyph.origin.y - anchor.origin.y) as f64 * axis.0) as Coord;
     let backward = match dir {
         TextDirection::Rtl => advance_x > (0.2 * size_h) as Coord,
         _ => advance_x < (-0.2 * size_h) as Coord,
@@ -635,85 +641,81 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                 if run.orientation != last.orientation {
                     LineDecision::StartNewLine
                 } else {
-                let last_axis = run_axis(last);
-                let last_end = run_anchor(last, glyphs);
-                let delta_along = ((run.origin.x - last_end.x) as f64 * last_axis.0
-                    + (run.origin.y - last_end.y) as f64 * last_axis.1)
-                    as Coord;
-                let delta_perp_raw = ((run.origin.x - last.origin.x) as f64 * (-last_axis.1)
-                    + (run.origin.y - last.origin.y) as f64 * last_axis.0)
-                    as Coord;
-                // textRise correction (pdf.js evaluator.js:2927-2934): the
-                // rise change between objects contributes to the raw
-                // perpendicular jump but is not line movement.  pdf.js
-                // applies the correction ONLY in the |advanceYCorrected| >
-                // height branch — the backward-jump branch tests the RAW
-                // advanceY (:2913), rise baked into both transforms.
-                let delta_perp = delta_perp_raw - (run.rise - last.rise);
-                // All three thresholds come from the CURRENT chunk's
-                // transform, set once at chunk init from its first glyph
-                // (evaluator.js ensureTextContentItem): height =
-                // hypot(trm[2], trm[3]), the horizontal scale =
-                // hypot(trm[0], trm[1]) — never from the incoming glyph.
-                let (size_h, height) = last
-                    .glyphs
-                    .iter()
-                    .rev()
-                    .find_map(|&index| {
-                        glyphs.get(index).filter(|g| !walk_invisible(&g.text))
-                    })
-                    .map(|g| {
-                        (
-                            (g.trm[0] as f64).hypot(g.trm[1] as f64).abs().max(1_000.0),
-                            (g.trm[2] as f64).hypot(g.trm[3] as f64).abs().max(1_000.0),
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        let s = last.font_size.abs().max(1_000) as f64;
-                        (s, s)
-                    });
+                    let last_axis = run_axis(last);
+                    let last_end = run_anchor(last, glyphs);
+                    let delta_along = ((run.origin.x - last_end.x) as f64 * last_axis.0
+                        + (run.origin.y - last_end.y) as f64 * last_axis.1)
+                        as Coord;
+                    let delta_perp_raw = ((run.origin.x - last.origin.x) as f64 * (-last_axis.1)
+                        + (run.origin.y - last.origin.y) as f64 * last_axis.0)
+                        as Coord;
+                    // textRise correction (pdf.js evaluator.js:2927-2934): the
+                    // rise change between objects contributes to the raw
+                    // perpendicular jump but is not line movement.  pdf.js
+                    // applies the correction ONLY in the |advanceYCorrected| >
+                    // height branch — the backward-jump branch tests the RAW
+                    // advanceY (:2913), rise baked into both transforms.
+                    let delta_perp = delta_perp_raw - (run.rise - last.rise);
+                    // All three thresholds come from the CURRENT chunk's
+                    // transform, set once at chunk init from its first glyph
+                    // (evaluator.js ensureTextContentItem): height =
+                    // hypot(trm[2], trm[3]), the horizontal scale =
+                    // hypot(trm[0], trm[1]) — never from the incoming glyph.
+                    let (size_h, height) = last
+                        .glyphs
+                        .iter()
+                        .rev()
+                        .find_map(|&index| glyphs.get(index).filter(|g| !walk_invisible(&g.text)))
+                        .map(|g| {
+                            (
+                                (g.trm[0] as f64).hypot(g.trm[1] as f64).abs().max(1_000.0),
+                                (g.trm[2] as f64).hypot(g.trm[3] as f64).abs().max(1_000.0),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            let s = last.font_size.abs().max(1_000) as f64;
+                            (s, s)
+                        });
 
-                // The oracle repairs pdf.js's hasEOL omissions between
-                // two text objects with different baselines, capping the
-                // window at 12pt so large display type does not swallow
-                // small baseline jumps (text-run-diff pdfjs_lines: |dy| >
-                // max(2, min(size, 12))).
-                let baseline_jump =
-                    2_000_000i64.max((height as i64).min(12 * 1_000_000));
-                // pdf.js horizontal branch (evaluator.js:2905-2945):
-                if delta_perp_raw.abs() > baseline_jump {
-                    // Baseline change past the repair window.
-                    LineDecision::StartNewLine
-                } else if run.orientation != 0 && delta_perp_raw.abs() > 4 * 1_000_000 {
-                    // The oracle's rotated grouping chains items on one
-                    // axis within a 4pt perpendicular baseline tolerance
-                    // (text-run-diff pdfjs_rotated_lines); a wider jump is
-                    // a second parallel row (issue9949: two 10-degree rows
-                    // 10pt apart stay separate groups).
-                    LineDecision::StartNewLine
-                } else if delta_along
-                    < -(NEGATIVE_SPACE_MAX * size_h) as Coord
-                    && delta_perp_raw.abs() > (height / 2.0) as Coord
-                {
-                    // Jumped left beyond a word boundary AND half a line
-                    // height away: EOL.
-                    LineDecision::StartNewLine
-                } else if delta_perp.abs() > height as Coord {
-                    // Jumped more than one rise-corrected line height.
-                    // Equal row spacing (leading == font size) stays: pdf.js
-                    // splits such rows only when its raw-float |advanceY|
-                    // exceeds height by an accumulation epsilon
-                    // (issue11913's 9.6032-on-9.6032 header rows), which
-                    // micro-point geometry cannot reproduce — the fixture is
-                    // registered.
-                    LineDecision::StartNewLine
-                } else {
-                    // Thin gaps, backward jumps and flow spaces all stay in
-                    // the current line (pdf.js flushes the item but the line
-                    // continues); the synthetic-space window applies at join
-                    // time.
-                    LineDecision::ContinueLine
-                }
+                    // The oracle repairs pdf.js's hasEOL omissions between
+                    // two text objects with different baselines, capping the
+                    // window at 12pt so large display type does not swallow
+                    // small baseline jumps (text-run-diff pdfjs_lines: |dy| >
+                    // max(2, min(size, 12))).
+                    let baseline_jump = 2_000_000i64.max((height as i64).min(12 * 1_000_000));
+                    // pdf.js horizontal branch (evaluator.js:2905-2945):
+                    if delta_perp_raw.abs() > baseline_jump {
+                        // Baseline change past the repair window.
+                        LineDecision::StartNewLine
+                    } else if run.orientation != 0 && delta_perp_raw.abs() > 4 * 1_000_000 {
+                        // The oracle's rotated grouping chains items on one
+                        // axis within a 4pt perpendicular baseline tolerance
+                        // (text-run-diff pdfjs_rotated_lines); a wider jump is
+                        // a second parallel row (issue9949: two 10-degree rows
+                        // 10pt apart stay separate groups).
+                        LineDecision::StartNewLine
+                    } else if delta_along < -(NEGATIVE_SPACE_MAX * size_h) as Coord
+                        && delta_perp_raw.abs() > (height / 2.0) as Coord
+                    {
+                        // Jumped left beyond a word boundary AND half a line
+                        // height away: EOL.
+                        LineDecision::StartNewLine
+                    } else if delta_perp.abs() > height as Coord {
+                        // Jumped more than one rise-corrected line height.
+                        // Equal row spacing (leading == font size) stays: pdf.js
+                        // splits such rows only when its raw-float |advanceY|
+                        // exceeds height by an accumulation epsilon
+                        // (issue11913's 9.6032-on-9.6032 header rows), which
+                        // micro-point geometry cannot reproduce — the fixture is
+                        // registered.
+                        LineDecision::StartNewLine
+                    } else {
+                        // Thin gaps, backward jumps and flow spaces all stay in
+                        // the current line (pdf.js flushes the item but the line
+                        // continues); the synthetic-space window applies at join
+                        // time.
+                        LineDecision::ContinueLine
+                    }
                 }
             }
         };
@@ -789,24 +791,12 @@ enum LineDecision {
 
 /// Whitespace and invisible format marks never participate in the line
 /// walk: pdf.js drops format marks outright (evaluator.js:3018) and turns
-/// whitespace into cursor movement (:3033-3049) — JS `\s` plus the Cf
-/// ranges pdf.js's SpecialCharRegExp routes to format marks.
+/// whitespace into cursor movement (:3033-3049) — JS `\s` plus the full
+/// Unicode Cf (format) category that pdf.js's SpecialCharRegExp routes to
+/// format marks (generated from Unicode 15; 21 ranges).
 fn walk_invisible(text: &str) -> bool {
-    text.chars().all(|ch| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '\u{00ad}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{feff}'
-                    | '\u{fff9}'..='\u{fffb}'
-            )
-    })
+    text.chars().all(|ch| ch.is_whitespace() || matches!(ch, '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'))
 }
-
 
 fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
