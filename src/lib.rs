@@ -350,6 +350,13 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
         let axis = glyph_axis(glyph);
         let orientation = axis_orientation(axis);
         let mut synthetic_space = false;
+        // pdf.js skips compareWithLastPosition for zero-width diacritics
+        // (buildTextContentItem: `if (category.isZeroWidthDiacritic)`,
+        // evaluator.js:3040 — a combining mark neither splits the chunk
+        // nor updates the anchor, wherever a Td painted it).
+        let is_zero_width_mark =
+            unicode_bidi::bidi_class(glyph.text.chars().next().unwrap_or(' '))
+                == unicode_bidi::BidiClass::NSM;
         let continues = match runs.last_mut() {
             Some(run)
                 if run.font == glyph.font
@@ -359,7 +366,11 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                     && run.orientation == orientation
                     && run.mcid == glyph.mcid =>
             {
-                if run.vertical {
+                if is_zero_width_mark {
+                    // Combining marks join unconditionally and leave the
+                    // anchor alone.
+                    true
+                } else if run.vertical {
                     // Vertical writing keeps the proximity path: the chunk
                     // conditions are the horizontal-branch geometry.
                     follows_advance(run, glyph)
