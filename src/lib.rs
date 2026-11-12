@@ -400,6 +400,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                             ws_before,
                             glyph,
                             &mut synthetic_space,
+                            run.text.ends_with(char::is_whitespace),
                         ),
                         None => false,
                     }
@@ -478,6 +479,7 @@ fn continues_chunk(
     ws_before: bool,
     glyph: &Glyph,
     synthetic_space: &mut bool,
+    trailing_space: bool,
 ) -> bool {
     let size_h = (anchor.trm[0] as f64)
         .hypot(anchor.trm[1] as f64)
@@ -514,11 +516,16 @@ fn continues_chunk(
     // CONTINUES; an advance PAST the window flushes the chunk and pushes
     // a standalone whitespace item — every forward gap wider than
     // 0.6 x font size is a chunk boundary.  The join's window re-inserts
-    // the word space between the split runs.
+    // the word space between the split runs.  pdf.js never doubles the
+    // space: the glyph before us may be a literal space char that already
+    // carries the word break (the oracle consumes whitespace glyphs as
+    // cursor movement and synthesises at most one space per gap), so a run
+    // text already ending in whitespace suppresses the synthesis.
     if gap > (0.102 * size_h) as Coord
         && gap <= (0.6 * size_h) as Coord
         && !glyph.text.starts_with(' ')
         && !anchor.text.ends_with(' ')
+        && !trailing_space
     {
         *synthetic_space = true;
     }
