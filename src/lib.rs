@@ -128,6 +128,11 @@ impl Default for PageBox {
     }
 }
 
+#[cfg(feature = "pdfjs-bidi")]
+pub mod pdfjs_bidi;
+#[cfg(feature = "pdfjs-bidi")]
+mod pdfjs_bidi_tables;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TextDirection {
@@ -598,19 +603,29 @@ fn run_visual_projection(run: &TextRun, axis: (f64, f64), glyphs: &[Glyph]) -> i
 }
 
 fn logical_line_text(text: &str) -> String {
-    use unicode_bidi::{bidi_class, BidiClass, BidiInfo};
-
-    if !text
-        .chars()
-        .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
+    // 兼容模式（pdfjs-bidi feature）：pdf.js 的遗留 bidi 算法逐位对齐
+    // T1 文本 oracle；默认路径 = unicode_bidi 的现代 UAX#9。
+    #[cfg(feature = "pdfjs-bidi")]
     {
-        return text.to_string();
+        return crate::pdfjs_bidi::reorder(text);
     }
-    let bidi = BidiInfo::new(text, None);
-    bidi.paragraphs
-        .iter()
-        .map(|paragraph| bidi.reorder_line(paragraph, paragraph.range.clone()))
-        .collect()
+
+    #[cfg(not(feature = "pdfjs-bidi"))]
+    {
+        use unicode_bidi::{bidi_class, BidiClass, BidiInfo};
+
+        if !text
+            .chars()
+            .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
+        {
+            return text.to_string();
+        }
+        let bidi = BidiInfo::new(text, None);
+        bidi.paragraphs
+            .iter()
+            .map(|paragraph| bidi.reorder_line(paragraph, paragraph.range.clone()))
+            .collect()
+    }
 }
 
 fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {

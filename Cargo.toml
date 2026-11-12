@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# pdf.js 的遗留 bidi 兼容模式（T1 文本 oracle 对齐路径）；默认走
+# unicode_bidi 的现代 UAX#9。
+pdfjs-bidi = []
+
 [dependencies]
 serde.workspace = true
 unicode-bidi = "0.3"
