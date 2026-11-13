@@ -1,0 +1,715 @@
+//! The translation-facing semantic IR (M4).
+//!
+//! Design: `docs/notes/translation-doc-ir-design.md`.  The IR sits between
+//! the layout facts ([`LayoutPage`]) and the output plan the writer builds:
+//! paragraphs carry their source geometry, their segmented text (translatable
+//! runs plus non-translatable placeholders) and the translation that a
+//! pluggable provider produced.  Geometry stays in micro-points, like every
+//! other layout structure; text sizes are carried in points alongside.
+//!
+//! The v1 paragraph builder keeps the grouping deliberately simple — one
+//! layout block is one paragraph, with a role guess from size and page
+//! position.  Cross-block continuation, reading-order repair and placeholder
+//! detection are later slices; the shapes below are the contract those
+//! slices fill in.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Coord, LayoutPage, MICRO_POINTS_PER_POINT, Rect};
+
+/// Semantic role of a paragraph, consumed by the typesetter and the
+/// translation policy (what to translate, what to skip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemClass {
+    Body,
+    Heading,
+    Caption,
+    Footnote,
+    /// Page header — skipped by the default translation policy.
+    Header,
+    /// Page footer — skipped by the default translation policy.
+    Footer,
+    Formula,
+    Table,
+    ListItem,
+    /// Decorative or non-content region; never translated.
+    Abandon,
+    Reference,
+    Code,
+}
+
+/// One non-translatable fragment inside a paragraph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Placeholder {
+    pub id: u32,
+    pub kind: PlaceholderKind,
+    /// Glyph range of the fragment inside the paragraph's source runs.
+    pub source: std::ops::Range<usize>,
+    pub render: PlaceholderRender,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceholderKind {
+    Citation,
+    Formula,
+    Number,
+    Code,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceholderRender {
+    /// Re-emit the original glyphs unchanged.
+    Keep,
+    /// Rebuild from LaTeX through an external formula engine.
+    Formula(String),
+    /// Drop the fragment.
+    Omit,
+}
+
+/// Ordered text: translatable runs interleaved with placeholders.  A
+/// translation provider only ever sees the `Text` segments; placeholders are
+/// re-inserted around them by the typesetter.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SegText {
+    pub segments: Vec<Seg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Seg {
+    Text(String),
+    Placeholder(Placeholder),
+}
+
+impl SegText {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { segments: vec![Seg::Text(text.into())] }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.iter().all(|seg| match seg {
+            Seg::Text(text) => text.trim().is_empty(),
+            Seg::Placeholder(_) => true,
+        })
+    }
+
+    /// The concatenated translatable text (placeholders omitted).
+    pub fn translatable_text(&self) -> String {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg::Text(text) => Some(text.as_str()),
+                Seg::Placeholder(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// Shared style entry; paragraphs reference it by index to keep the
+/// serialized contract small (hundreds of characters, a handful of styles).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SegStyle {
+    pub font: String,
+    /// Modal glyph size of the style group, in points.
+    pub size_pt: f64,
+}
+
+/// One translatable paragraph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Paragraph {
+    pub id: u32,
+    pub src_page: u32,
+    /// LayoutPage block indices making up the paragraph (continuation joins
+    /// list several, in reading order).
+    pub blocks: Vec<usize>,
+    /// Union of the member blocks' bounding boxes, in micro-points.
+    pub region: Rect,
+    /// Modal glyph size, in points.
+    pub size_pt: f64,
+    pub style_id: usize,
+    pub class: SemClass,
+    pub text: SegText,
+    pub translation: Option<SegText>,
+    pub fit: Option<FitResult>,
+    pub status: ParagraphStatus,
+}
+
+/// The typesetter's verdict for one paragraph.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FitResult {
+    /// Scale factor applied to the base size (1.0 = untouched).
+    pub scale: f64,
+    /// Lines the paragraph needed at that scale.
+    pub lines: u32,
+    /// True when the paragraph did not fit even at the scale floor.
+    pub overflow: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParagraphStatus {
+    Pending,
+    Translated,
+    /// Paragraph split across output pairs; the rest moved to padding pages.
+    OverflowContinued,
+    /// Left untranslated (policy: skip class, empty translation, failure).
+    Untranslated,
+}
+
+/// The document-level semantic IR.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocIr {
+    pub pages: Vec<SemPage>,
+    pub styles: Vec<SegStyle>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SemPage {
+    pub index: u32,
+    /// Page size (crop box) in micro-points.
+    pub size: [crate::Coord; 2],
+    pub paragraphs: Vec<Paragraph>,
+}
+
+/// The pairing the output plan produced (filled by the writer, not here).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Association {
+    pub paragraph: u32,
+    pub src_page: u32,
+    /// Region on the source page, in micro-points.
+    pub src_region: Rect,
+    /// Output page pair index (0-based; pairs are the odd/even spread).
+    pub out_pair: u32,
+    pub status: ParagraphStatus,
+}
+
+/// Role guess for v1: large single short lines are headings, page-edge
+/// single lines are headers/footers, everything else is body text.
+fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt: f64, body_mode: f64, char_count: usize) -> SemClass {
+    let height = page_height.max(1);
+    let top_band = block_bbox.top >= height - height / 8;
+    let bottom_band = block_bbox.bottom <= height / 8;
+    if line_count == 1 && char_count <= 120 {
+        if top_band {
+            return SemClass::Header;
+        }
+        if bottom_band {
+            return SemClass::Footer;
+        }
+        if body_mode > 0.0 && size_pt >= body_mode * 1.3 {
+            return SemClass::Heading;
+        }
+    }
+    SemClass::Body
+}
+
+/// Builds the v1 semantic paragraphs from one laid-out page: one layout
+/// block becomes one paragraph, the region is the block union and the
+/// paragraph style is the modal (font, size) of its runs.
+pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (Vec<Paragraph>, Vec<SegStyle>) {
+    // The body-size mode: the most common (rounded) size across all runs on
+    // the page, used by the heading heuristic.
+    let mut size_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
+    for block in &page.blocks {
+        for line in &block.lines {
+            for run in &line.runs {
+                let size_pt = run.font_size as f64 / MICRO_POINTS_PER_POINT as f64;
+                *size_counts
+                    .entry((run.font.clone(), (size_pt * 4.0).round() as i64))
+                    .or_insert(0) += run.text.chars().count();
+            }
+        }
+    }
+    let body_mode = size_counts
+        .iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|((_, quarter), _)| *quarter as f64 / 4.0)
+        .unwrap_or(0.0);
+
+    let mut styles: Vec<SegStyle> = Vec::new();
+    let mut paragraphs = Vec::new();
+    for (index, block) in page.blocks.iter().enumerate() {
+        let char_count: usize = block
+            .lines
+            .iter()
+            .map(|line| line.text.chars().count())
+            .sum();
+        if char_count == 0 {
+            continue;
+        }
+        // Modal (font, size) within the block.
+        let mut block_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
+        for line in &block.lines {
+            for run in &line.runs {
+                let size_pt = run.font_size as f64 / MICRO_POINTS_PER_POINT as f64;
+                *block_counts
+                    .entry((run.font.clone(), (size_pt * 4.0).round() as i64))
+                    .or_insert(0) += run.text.chars().count();
+            }
+        }
+        let modal = block_counts
+            .iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|((font, quarter), _)| (font.clone(), *quarter as f64 / 4.0));
+        let (font, size_pt) = modal.unwrap_or_else(|| ("unknown".into(), 10.0));
+        let style_id = match styles.iter().position(|style| style.font == font && (style.size_pt * 4.0).round() == (size_pt * 4.0).round()) {
+            Some(id) => id,
+            None => {
+                styles.push(SegStyle { font, size_pt });
+                styles.len() - 1
+            }
+        };
+        let line_count = block.lines.len();
+        let class = guess_class(
+            &block.bbox,
+            (page_height_pt * MICRO_POINTS_PER_POINT as f64) as Coord,
+            line_count,
+            size_pt,
+            body_mode,
+            char_count,
+        );
+        paragraphs.push(Paragraph {
+            id: index as u32,
+            src_page: page.page,
+            blocks: vec![index],
+            region: block.bbox,
+            size_pt,
+            style_id,
+            class,
+            text: SegText::plain(
+                block.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"),
+            ),
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+        });
+    }
+    (paragraphs, styles)
+}
+
+/// The v1 entry point: paragraphs only, styles internal.
+pub fn build_paragraphs(page: &LayoutPage, page_height_pt: f64) -> Vec<Paragraph> {
+    build_paragraphs_with_styles(page, page_height_pt).0
+}
+
+impl DocIr {
+    /// Builds the IR from laid-out pages.  `page_height_pt` is the crop-box
+    /// height of each page in points, in the same order.
+    pub fn from_layout_pages<'a>(pages: impl IntoIterator<Item = &'a LayoutPage>, heights_pt: &[f64]) -> Self {
+        let mut styles: Vec<SegStyle> = Vec::new();
+        let mut out = Vec::new();
+        for page in pages {
+            let mut styles_for_page: Vec<SegStyle> = Vec::new();
+            let height = heights_pt
+                .get(page.page as usize)
+                .copied()
+                .unwrap_or(792.0);
+            let (mut paragraphs, page_styles) = build_paragraphs_with_styles(page, height);
+            styles_for_page = page_styles;
+            for paragraph in &mut paragraphs {
+                // Re-key the paragraph to the document-wide style pool.
+                let (font, size) = {
+                    let style = styles_for_page
+                        .get(paragraph.style_id)
+                        .cloned()
+                        .unwrap_or(SegStyle { font: "unknown".into(), size_pt: paragraph.size_pt });
+                    (style.font, style.size_pt)
+                };
+                paragraph.style_id = match styles.iter().position(|existing| {
+                    existing.font == font && (existing.size_pt * 4.0).round() == (size * 4.0).round()
+                }) {
+                    Some(id) => id,
+                    None => {
+                        styles.push(SegStyle { font, size_pt: size });
+                        styles.len() - 1
+                    }
+                };
+            }
+            out.push(SemPage {
+                index: page.page,
+                size: [page.page_box.crop.right, page.page_box.crop.top],
+                paragraphs,
+            });
+        }
+        Self { pages: out, styles }
+    }
+
+    /// Applies a translation provider to every paragraph the default policy
+    /// translates (body, heading, caption, footnote, list, reference — not
+    /// headers/footers/formulas/tables/abandon).  Empty source paragraphs are
+    /// marked untranslated.
+    pub fn apply_translation(&mut self, provider: &mut dyn TranslationProvider) {
+        for page in &mut self.pages {
+            for paragraph in &mut page.paragraphs {
+                if !matches!(
+                    paragraph.class,
+                    SemClass::Body
+                        | SemClass::Heading
+                        | SemClass::Caption
+                        | SemClass::Footnote
+                        | SemClass::ListItem
+                        | SemClass::Reference
+                ) {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    continue;
+                }
+                let source = paragraph.text.translatable_text();
+                if source.trim().is_empty() {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    continue;
+                }
+                let translated = provider.translate(paragraph.id, &source);
+                if translated.trim().is_empty() {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                } else {
+                    paragraph.translation = Some(SegText::plain(translated));
+                    paragraph.status = ParagraphStatus::Translated;
+                }
+            }
+        }
+    }
+
+    /// The association records for the current state (pair indices are
+    /// 1:1 with source pages until an overflow pass re-flows them).
+    pub fn associations(&self) -> Vec<Association> {
+        let mut out = Vec::new();
+        for page in &self.pages {
+            for paragraph in &page.paragraphs {
+                out.push(Association {
+                    paragraph: paragraph.id,
+                    src_page: paragraph.src_page,
+                    src_region: paragraph.region,
+                    out_pair: paragraph.src_page,
+                    status: paragraph.status,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn doc_ir_style_ref(paragraph: &mut Paragraph, _styles: &mut Vec<SegStyle>) -> SegStyle {
+    // The per-page builder already resolved a style; the caller re-keys it.
+    SegStyle {
+        font: String::new(),
+        size_pt: paragraph.size_pt,
+    }
+}
+
+/// A pluggable translation source.  The engine never talks to an LLM
+/// directly: the CLI wires a provider (the deterministic perturbation
+/// simulator first, an external service later).
+pub trait TranslationProvider {
+    fn translate(&mut self, paragraph_id: u32, text: &str) -> String;
+}
+
+/// Deterministic pseudo-translation: shuffles word order and expands the
+/// length by a seeded random percentage, simulating the target-language
+/// expansion the typesetter must absorb.  Placeholders are the caller's
+/// responsibility (they never reach the provider).
+pub struct PerturbationProvider {
+    seed: u64,
+    state: u64,
+    min_expansion_pct: u32,
+    max_expansion_pct: u32,
+    pub translations: usize,
+}
+
+impl PerturbationProvider {
+    /// `seed` makes the whole run reproducible; expansion bounds are
+    /// inclusive percentages (e.g. 15..=60 emulates EN→DE growth).
+    pub fn new(seed: u64, min_expansion_pct: u32, max_expansion_pct: u32) -> Self {
+        Self {
+            seed: seed.max(1),
+            state: seed.max(1),
+            min_expansion_pct: min_expansion_pct.min(max_expansion_pct),
+            max_expansion_pct: max_expansion_pct.max(min_expansion_pct),
+            translations: 0,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // xorshift64*; deterministic and dependency-free.
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    fn expansion_pct(&mut self) -> u32 {
+        let span = self.max_expansion_pct - self.min_expansion_pct;
+        if span == 0 {
+            return self.min_expansion_pct;
+        }
+        self.min_expansion_pct + (self.next_u64() % u64::from(span + 1)) as u32
+    }
+}
+
+impl TranslationProvider for PerturbationProvider {
+    fn translate(&mut self, paragraph_id: u32, text: &str) -> String {
+        self.translations += 1;
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            return String::new();
+        }
+        // Seed the stream from (seed, paragraph id) only, so output is
+        // stable regardless of provider call order.
+        self.state = self
+            .seed
+            .wrapping_mul(0x9E3779B97F4A7C15)
+            .wrapping_add(u64::from(paragraph_id).wrapping_mul(0x636413622384679))
+            .wrapping_add(0x2545F4914F6CDD1D)
+            .max(1);
+
+        let pct = self.expansion_pct();
+        let source_chars: Vec<char> = text.chars().collect();
+        let target_len = ((source_chars.len() as u64 * (100 + u64::from(pct))) / 100)
+            .max(1) as usize;
+
+        // Fisher-Yates over words with the seeded stream, then grow by
+        // cycling the shuffled words with random case flips for ASCII.
+        let mut rng_words = words.clone();
+        for i in (1..rng_words.len()).rev() {
+            let j = (self.next_u64() % u64::from(i as u64 + 1)) as usize;
+            rng_words.swap(i, j);
+        }
+        let mut out = String::with_capacity(target_len * 4);
+        let mut cursor = 0usize;
+        while out.chars().count() < target_len {
+            let word = rng_words[cursor % rng_words.len()];
+            let flipped: String = word
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphabetic() && self.next_u64() % 4 == 0 {
+                        if ch.is_lowercase() {
+                            ch.to_ascii_uppercase()
+                        } else {
+                            ch.to_ascii_lowercase()
+                        }
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&flipped);
+            cursor += 1;
+            if cursor > target_len * 2 {
+                break; // defensive: never loop forever on pathological input
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Block, Glyph, GlyphFlags, Line, LayoutPage, PageBox, Point, TextRun};
+
+    fn glyph(text: &str, font_size: Coord) -> Glyph {
+        let m = MICRO_POINTS_PER_POINT;
+        Glyph {
+            text: text.to_string(),
+            gid: 0,
+            text_object: 0,
+            mcid: None,
+            font: "F1".into(),
+            font_size,
+            origin: Point::new(0, 0),
+            advance: Point::new(0, 0),
+            tfs: font_size,
+            pen: Point::new(0, 0),
+            trm: [m, 0, 0, m, 0, 0],
+            bbox_tight: Rect::new(0, 0, 1000, 1000),
+            bbox_loose: Rect::new(0, 0, 1000, 1000),
+            render_mode: 0,
+            dir: crate::TextDirection::Ltr,
+            vertical: false,
+            rise: 0,
+            flags: GlyphFlags::default(),
+        }
+    }
+
+    fn run(text: &str, font_size: Coord) -> TextRun {
+        TextRun {
+            text: text.to_string(),
+            font: "F1".into(),
+            font_size,
+            tfs: font_size,
+            text_object: 0,
+            mcid: None,
+            origin: Point::new(0, 0),
+            advance: Point::new(0, 0),
+            dir: crate::TextDirection::Ltr,
+            vertical: false,
+            rise: 0,
+            orientation: 0,
+            glyphs: Vec::new(),
+            pending_space: false,
+        }
+    }
+
+    #[test]
+    fn blocks_become_paragraphs_with_roles_and_styles() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(0, PageBox::default());
+        // A small heading-sized line high on the page and a body line.
+        let mut heading_glyph = glyph("H", 24 * m);
+        heading_glyph.origin = Point::new(0, 400 * m);
+        let mut body_glyph = glyph("b", 10 * m);
+        body_glyph.origin = Point::new(0, 300 * m);
+        page.glyphs = vec![heading_glyph, body_glyph];
+        page.group();
+        // Force the block split the grouping pass may or may not make.
+        if page.blocks.len() < 2 {
+            page.blocks = vec![
+                Block {
+                    reading_order: 0,
+                    bbox: Rect::new(0, 400 * m, 200 * m, 430 * m),
+                    lines: vec![Line {
+                        baseline: 420 * m,
+                        orientation: 0,
+                        bbox: Rect::new(0, 400 * m, 200 * m, 430 * m),
+                        runs: vec![run("Heading", 24 * m)],
+                        mcids: Vec::new(),
+                        text: "Heading".into(),
+                    }],
+                },
+                Block {
+                    reading_order: 1,
+                    bbox: Rect::new(0, 290 * m, 400 * m, 310 * m),
+                    lines: vec![Line {
+                        baseline: 300 * m,
+                        orientation: 0,
+                        bbox: Rect::new(0, 290 * m, 400 * m, 310 * m),
+                        runs: vec![run("Body text follows here.", 10 * m)],
+                        mcids: Vec::new(),
+                        text: "Body text follows here.".into(),
+                    }],
+                },
+            ];
+        }
+        let paragraphs = build_paragraphs(&page, 792.0);
+        assert_eq!(paragraphs.len(), 2);
+        let heading = &paragraphs[0];
+        assert_eq!(heading.class, SemClass::Heading);
+        assert_eq!(heading.size_pt, 24.0);
+        let body = &paragraphs[1];
+        assert_eq!(body.class, SemClass::Body);
+        assert_ne!(body.style_id, heading.style_id, "different sizes, different styles");
+    }
+
+    #[test]
+    fn page_edge_single_lines_classify_as_header_and_footer() {
+        let m = MICRO_POINTS_PER_POINT;
+        let page_height = (792.0 * m as f64) as Coord;
+        let class_top = guess_class(
+            &Rect::new(0, page_height - 30 * m, 200 * m, page_height - 10 * m),
+            page_height,
+            1,
+            9.0,
+            9.0,
+            12,
+        );
+        let class_bottom = guess_class(
+            &Rect::new(0, 10 * m, 200 * m, 30 * m),
+            page_height,
+            1,
+            9.0,
+            9.0,
+            12,
+        );
+        assert_eq!(class_top, SemClass::Header);
+        assert_eq!(class_bottom, SemClass::Footer);
+    }
+
+    #[test]
+    fn perturbation_expands_and_is_deterministic() {
+        let mut a = PerturbationProvider::new(42, 15, 60);
+        let mut b = PerturbationProvider::new(42, 15, 60);
+        let text = "The quick brown fox jumps over the lazy dog near the river bank today";
+        let first = a.translate(7, text);
+        let second = b.translate(7, text);
+        assert_eq!(first, second, "same seed + same paragraph id = same output");
+        assert!(first.chars().count() > text.chars().count(), "expansion: {first}");
+        let mut c = PerturbationProvider::new(42, 15, 60);
+        let other = c.translate(8, text);
+        assert_ne!(first, other, "different paragraph ids diverge");
+        assert!(c.translations == 1);
+        let mut d = PerturbationProvider::new(42, 0, 0);
+        assert_eq!(d.translate(1, "Short text"), d.translate(1, "Short text"));
+    }
+
+    #[test]
+    fn apply_translation_skips_non_content_classes_and_marks_empty() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(0, PageBox::default());
+        page.blocks = vec![Block {
+            reading_order: 0,
+            bbox: Rect::new(0, 300 * m, 400 * m, 320 * m),
+            lines: vec![Line {
+                baseline: 310 * m,
+                orientation: 0,
+                bbox: Rect::new(0, 300 * m, 400 * m, 320 * m),
+                runs: vec![run("Body text.", 10 * m)],
+                mcids: Vec::new(),
+                text: "Body text.".into(),
+            }],
+        }];
+        page.glyphs = vec![glyph("Body text.", 10 * m)];
+        let mut ir = DocIr::from_layout_pages(std::iter::once(&page), &[792.0]);
+        // One paragraph, body class; also inject a header-class paragraph to
+        // verify the policy skip.
+        ir.pages[0].paragraphs.push(Paragraph {
+            id: 1,
+            src_page: 0,
+            blocks: vec![],
+            region: Rect::new(0, 700 * m, 200 * m, 720 * m),
+            size_pt: 9.0,
+            style_id: 0,
+            class: SemClass::Header,
+            text: SegText::plain("Page header"),
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+        });
+        ir.pages[0].paragraphs.push(Paragraph {
+            id: 2,
+            src_page: 0,
+            blocks: vec![],
+            region: Rect::new(0, 200 * m, 100 * m, 220 * m),
+            size_pt: 10.0,
+            style_id: 0,
+            class: SemClass::Body,
+            text: SegText::plain("   "),
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+        });
+        ir.apply_translation(&mut PerturbationProvider::new(1, 20, 20));
+        assert_eq!(ir.pages[0].paragraphs[0].status, ParagraphStatus::Translated);
+        assert!(ir.pages[0].paragraphs[0].translation.is_some());
+        assert_eq!(ir.pages[0].paragraphs[1].status, ParagraphStatus::Untranslated);
+        assert_eq!(ir.pages[0].paragraphs[2].status, ParagraphStatus::Untranslated);
+        let assoc = ir.associations();
+        assert_eq!(assoc.len(), 3);
+    }
+
+    #[test]
+    fn seg_text_helpers() {
+        let text = SegText::plain("hello");
+        assert!(!text.is_empty());
+        assert_eq!(text.translatable_text(), "hello");
+        let empty = SegText::plain("   ");
+        assert!(empty.is_empty());
+    }
+}

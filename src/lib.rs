@@ -168,6 +168,10 @@ impl Default for PageBox {
     }
 }
 
+pub mod doc_ir;
+
+pub use doc_ir::{build_paragraphs, Association, DocIr, FitResult, Paragraph, ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, TranslationProvider};
+
 #[cfg(feature = "pdfjs-bidi")]
 pub mod pdfjs_bidi;
 #[cfg(feature = "pdfjs-bidi")]
