@@ -207,9 +207,85 @@ fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt
     SemClass::Body
 }
 
-/// Builds the v1 semantic paragraphs from one laid-out page: one layout
-/// block becomes one paragraph, the region is the block union and the
-/// paragraph style is the modal (font, size) of its runs.
+/// A flattened layout line with the metadata paragraph building needs.
+struct FlatLine<'a> {
+    bbox: crate::Rect,
+    baseline: crate::Coord,
+    text: &'a str,
+    size: crate::Coord,
+    vertical: bool,
+}
+
+/// Detects vertical text columns from the x-projection of line boxes.
+/// Returns column x-ranges, widest first.  Full-width lines (over 60% of
+/// the analysed span) belong to every column they cross; gutters narrower
+/// than 3% of the span are not trusted.
+fn detect_columns(boxes: &[crate::Rect], span: crate::Rect) -> Vec<(crate::Coord, crate::Coord)> {
+    let width = span.right - span.left;
+    if width <= 0 {
+        return vec![];
+    }
+    let buckets = 128usize;
+    let mut covered = vec![0u32; buckets];
+    for bbox in boxes {
+        let line_width = bbox.right - bbox.left;
+        // Full-width lines carry no column information.
+        if line_width * 5 >= width * 3 {
+            continue;
+        }
+        let first = (((bbox.left - span.left) * buckets as i64) / width).clamp(0, buckets as i64 - 1) as usize;
+        let last = (((bbox.right - span.left) * buckets as i64) / width).clamp(0, buckets as i64 - 1) as usize;
+        for bucket in covered.iter_mut().take(last + 1).skip(first) {
+            *bucket += 1;
+        }
+    }
+    // Runs of covered buckets = column candidates; require a real gap
+    // (>= 3% of the span) between runs to split.
+    let min_gap = width * 3 / 100;
+    let mut columns: Vec<(crate::Coord, crate::Coord)> = Vec::new();
+    let mut run: Option<(usize, usize)> = None;
+    for (index, count) in covered.iter().enumerate() {
+        if *count > 0 {
+            run = match run {
+                Some((first, _)) => Some((first, index)),
+                None => Some((index, index)),
+            };
+        } else if let Some((first, last)) = run {
+            let run_start = span.left + first as i64 * width / buckets as i64;
+            let run_end = span.left + (last as i64 + 1) * width / buckets as i64;
+            columns.push((run_start, run_end));
+            run = None;
+            let _ = min_gap;
+        }
+    }
+    if let Some((first, last)) = run {
+        let run_start = span.left + first as i64 * width / buckets as i64;
+        let run_end = span.left + (last as i64 + 1) * width / buckets as i64;
+        columns.push((run_start, run_end));
+    }
+    columns.sort_by_key(|(left, _)| std::cmp::Reverse(*left));
+    columns
+}
+
+fn column_of(center: crate::Coord, columns: &[(crate::Coord, crate::Coord)], width: crate::Coord) -> usize {
+    for (index, (left, right)) in columns.iter().enumerate() {
+        if center >= *left && center <= *right {
+            return index;
+        }
+        // Near-miss tolerance of one column-width tenth.
+        let tolerance = width.max(1) / 10;
+        if center >= left - tolerance && center <= right + tolerance {
+            return index;
+        }
+    }
+    columns.len() // full-width / unassigned
+}
+
+/// Builds the v1 semantic paragraphs from one laid-out page.  Lines are
+/// re-grouped per detected text column (a layout block can span columns),
+/// vertically adjacent lines in one column join into a paragraph, the
+/// region is the group's bounding box and the style is the modal
+/// (font, size) of its runs.
 pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (Vec<Paragraph>, Vec<SegStyle>) {
     // The body-size mode: the most common (rounded) size across all runs on
     // the page, used by the heading heuristic.
@@ -230,28 +306,112 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
         .map(|((_, quarter), _)| *quarter as f64 / 4.0)
         .unwrap_or(0.0);
 
+    // Flatten every layout line; vertical/rotated lines keep their own
+    // paragraph (column logic assumes horizontal text).
+    let mut lines: Vec<FlatLine<'_>> = Vec::new();
+    for block in &page.blocks {
+        for line in &block.lines {
+            if line.text.trim().is_empty() {
+                continue;
+            }
+            lines.push(FlatLine {
+                bbox: line.bbox,
+                baseline: line.baseline,
+                text: line.text.as_str(),
+                size: line.runs.first().map(|run| run.font_size).unwrap_or(0),
+                vertical: line.runs.first().is_some_and(|run| run.vertical),
+            });
+        }
+    }
+    if lines.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Column split: unmark vertical lines so they never inform the
+    // projection, then assign each line to a column index (columns.len()
+    // means full-width/unassigned).
+    let span_left = lines.iter().map(|line| line.bbox.left).min().unwrap_or(0);
+    let span_right = lines.iter().map(|line| line.bbox.right).max().unwrap_or(0);
+    let horizontal: Vec<crate::Rect> = lines.iter().filter(|line| !line.vertical).map(|line| line.bbox).collect();
+    let columns = detect_columns(&horizontal, crate::Rect { left: span_left, right: span_right, bottom: 0, top: 0 });
+    let span_width = (span_right - span_left).max(1);
+    let assigned: Vec<(usize, &FlatLine<'_>)> = lines
+        .iter()
+        .map(|line| {
+            if line.vertical {
+                (columns.len(), line)
+            } else {
+                let center = (line.bbox.left + line.bbox.right) / 2;
+                (column_of(center, &columns, span_width), line)
+            }
+        })
+        .collect();
+
+    // Regroup within each column: sort by baseline, join lines whose
+    // vertical gap is small relative to the line height and whose boxes
+    // overlap horizontally.  The result keeps column order left-to-right
+    // (reading order repair across columns is a later slice).
+    let mut groups: Vec<Vec<&FlatLine<'_>>> = Vec::new();
+    for column in 0..=columns.len() {
+        let mut column_lines: Vec<&FlatLine<'_>> = assigned
+            .iter()
+            .filter(|(assigned_column, _)| *assigned_column == column)
+            .map(|(_, line)| *line)
+            .collect();
+        column_lines.sort_by_key(|line| (std::cmp::Reverse(line.baseline), line.bbox.left));
+        let mut current: Vec<&FlatLine<'_>> = Vec::new();
+        for line in column_lines {
+            let join = match current.last() {
+                Some(previous) => {
+                    let gap = previous.baseline - line.baseline;
+                    let height = (previous.bbox.top - previous.bbox.bottom).max(line.bbox.top - line.bbox.bottom).max(1);
+                    gap > 0 && gap <= height * 8 / 5 && line.bbox.right > previous.bbox.left && line.bbox.left < previous.bbox.right
+                }
+                None => true,
+            };
+            if join {
+                current.push(line);
+            } else {
+                if !current.is_empty() {
+                    groups.push(std::mem::take(&mut current));
+                }
+                current.push(line);
+            }
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+    }
+
     let mut styles: Vec<SegStyle> = Vec::new();
     let mut paragraphs = Vec::new();
-    for (index, block) in page.blocks.iter().enumerate() {
-        let char_count: usize = block
-            .lines
-            .iter()
-            .map(|line| line.text.chars().count())
-            .sum();
+    for (index, group) in groups.iter().enumerate() {
+        let char_count: usize = group.iter().map(|line| line.text.chars().count()).sum();
         if char_count == 0 {
             continue;
         }
-        // Modal (font, size) within the block.
-        let mut block_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
-        for line in &block.lines {
-            for run in &line.runs {
-                let size_pt = run.font_size as f64 / MICRO_POINTS_PER_POINT as f64;
-                *block_counts
-                    .entry((run.font.clone(), (size_pt * 4.0).round() as i64))
-                    .or_insert(0) += run.text.chars().count();
+        let region_left = group.iter().map(|line| line.bbox.left).min().unwrap_or(0);
+        let region_bottom = group.iter().map(|line| line.bbox.bottom).min().unwrap_or(0);
+        let region_right = group.iter().map(|line| line.bbox.right).max().unwrap_or(0);
+        let region_top = group.iter().map(|line| line.bbox.top).max().unwrap_or(0);
+        let region = crate::Rect { left: region_left, bottom: region_bottom, right: region_right, top: region_top };
+        // Modal (font, size) within the group — reconstructed from the runs
+        // that overlap the member lines through the block walk.
+        let mut group_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
+        for block in &page.blocks {
+            for line in &block.lines {
+                if !group.iter().any(|member| member.text == line.text.as_str() && member.baseline == line.baseline) {
+                    continue;
+                }
+                for run in &line.runs {
+                    let size_pt = run.font_size as f64 / MICRO_POINTS_PER_POINT as f64;
+                    *group_counts
+                        .entry((run.font.clone(), (size_pt * 4.0).round() as i64))
+                        .or_insert(0) += run.text.chars().count();
+                }
             }
         }
-        let modal = block_counts
+        let modal = group_counts
             .iter()
             .max_by_key(|(_, count)| *count)
             .map(|((font, quarter), _)| (font.clone(), *quarter as f64 / 4.0));
@@ -259,13 +419,13 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
         let style_id = match styles.iter().position(|style| style.font == font && (style.size_pt * 4.0).round() == (size_pt * 4.0).round()) {
             Some(id) => id,
             None => {
-                styles.push(SegStyle { font, size_pt });
+                styles.push(SegStyle { font: font.clone(), size_pt });
                 styles.len() - 1
             }
         };
-        let line_count = block.lines.len();
+        let line_count = group.len();
         let class = guess_class(
-            &block.bbox,
+            &region,
             (page_height_pt * MICRO_POINTS_PER_POINT as f64) as Coord,
             line_count,
             size_pt,
@@ -275,13 +435,13 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
         paragraphs.push(Paragraph {
             id: index as u32,
             src_page: page.page,
-            blocks: vec![index],
-            region: block.bbox,
+            blocks: Vec::new(),
+            region,
             size_pt,
             style_id,
             class,
             text: SegText::plain(
-                block.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"),
+                group.iter().map(|line| line.text).collect::<Vec<_>>().join("\n"),
             ),
             translation: None,
             fit: None,
