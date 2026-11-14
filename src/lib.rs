@@ -4,7 +4,7 @@
 //! with y pointing up.  The viewport adapter is the only place that flips y or
 //! converts to device pixels.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -316,7 +316,7 @@ fn flag_overlapping_duplicates(glyphs: &mut [Glyph]) {
     // measurable part of text extraction.  The map is dropped before the
     // mutable flag pass so the slices do not escape.
     let duplicates = {
-        let mut seen: HashMap<(&str, Coord, &str), Vec<(Coord, Coord)>> = HashMap::new();
+        let mut seen: FxHashMap<(&str, Coord, &str), Vec<(Coord, Coord)>> = FxHashMap::default();
         let mut duplicates = Vec::new();
         for (index, glyph) in glyphs.iter().enumerate() {
             if glyph.flags.actual_text || glyph.text.trim().is_empty() {
