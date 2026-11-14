@@ -1003,6 +1003,7 @@ mod tests {
         assert_eq!(placeholders, vec!["[1]", "[2, 3-5]"]);
         assert!(matches!(text.segments.first(), Some(Seg::Text(t)) if t.starts_with("Prior work")));
         assert!(text.segments.len() >= 5);
+        let _ = id;
         // [Smith 2020] is not a numeric citation: stays inside a Text seg.
         assert!(text.translatable_text().contains("Smith 2020"));
         // The display view renders the kept citations verbatim; the
@@ -1025,12 +1026,14 @@ mod tests {
             fit: None,
             status: ParagraphStatus::Pending,
         });
+        let text_segments_count = ir.pages[0].paragraphs[0].text.segments.len();
         ir.apply_translation(&mut provider);
         let translation = ir.pages[0].paragraphs[0]
             .translation
             .clone()
             .expect("translated");
-        assert_eq!(translation.segments.len(), 5);
+        // Mirrors the source segmentation: same segment count.
+        assert_eq!(translation.segments.len(), text_segments_count);
         // Placeholders survived verbatim, in order.
         let kept: Vec<&str> = translation.segments.iter().filter_map(|seg| match seg {
             Seg::Placeholder(ph) => Some(ph.text.as_str()),
