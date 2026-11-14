@@ -46,6 +46,8 @@ pub struct Placeholder {
     pub kind: PlaceholderKind,
     /// Glyph range of the fragment inside the paragraph's source runs.
     pub source: std::ops::Range<usize>,
+    /// The verbatim fragment (what `Keep` re-renders).
+    pub text: String,
     pub render: PlaceholderRender,
 }
 
@@ -95,6 +97,82 @@ impl SegText {
             Seg::Text(text) => text.trim().is_empty(),
             Seg::Placeholder(_) => true,
         })
+    }
+
+    /// Builds segmented text, carving bracketed numeric citations
+    /// (`[1]`, `[2,3]`, `[4-7]`) out into [`Seg::Placeholder`] segments so a
+    /// translation provider never sees them (they survive verbatim).
+    /// `next_placeholder_id` hands out unique ids; the caller owns the
+    /// counter so ids stay unique across a document.
+    pub fn with_citation_placeholders(text: &str, next_placeholder_id: &mut u32) -> Self {
+        let mut segments: Vec<Seg> = Vec::new();
+        let mut push_text = |segments: &mut Vec<Seg>, slice: &str| {
+            if !slice.is_empty() {
+                segments.push(Seg::Text(slice.to_string()));
+            }
+        };
+        let bytes = text.as_bytes();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            if bytes[cursor] == b'[' {
+                match citation_span(text, cursor) {
+                    Some((end, inner)) => {
+                        // `inner` is just past the `[`; everything before the
+                        // bracket was already pushed, so only the citation
+                        // itself is emitted here.
+                        let _ = inner;
+                        let id = *next_placeholder_id;
+                        *next_placeholder_id += 1;
+                        segments.push(Seg::Placeholder(Placeholder {
+                            id,
+                            kind: PlaceholderKind::Citation,
+                            source: cursor..end,
+                            text: text[cursor..end].to_string(),
+                            render: PlaceholderRender::Keep,
+                        }));
+                        cursor = end;
+                    }
+                    None => {
+                        let next = bytes[cursor + 1..]
+                            .iter()
+                            .position(|byte| *byte == b'[')
+                            .map(|offset| cursor + 1 + offset)
+                            .unwrap_or(bytes.len());
+                        push_text(&mut segments, &text[cursor..next]);
+                        cursor = next;
+                    }
+                }
+            } else {
+                let next = bytes[cursor..]
+                    .iter()
+                    .position(|byte| *byte == b'[')
+                    .map(|offset| cursor + offset)
+                    .unwrap_or(bytes.len());
+                push_text(&mut segments, &text[cursor..next]);
+                cursor = next;
+            }
+        }
+        if segments.is_empty() {
+            return Self::plain(text);
+        }
+        Self { segments }
+    }
+
+    /// The string the typesetter lays out: text segments (translated or
+    /// source) with kept placeholders rendered verbatim in position.
+    pub fn display_text(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.segments {
+            match seg {
+                Seg::Text(text) => out.push_str(text),
+                Seg::Placeholder(placeholder) => match placeholder.render {
+                    PlaceholderRender::Keep => out.push_str(&placeholder.text),
+                    PlaceholderRender::Omit => {}
+                    PlaceholderRender::Formula(_) => out.push_str(&placeholder.text),
+                },
+            }
+        }
+        out
     }
 
     /// The concatenated translatable text (placeholders omitted).
@@ -185,6 +263,29 @@ pub struct Association {
     /// Output page pair index (0-based; pairs are the odd/even spread).
     pub out_pair: u32,
     pub status: ParagraphStatus,
+}
+
+/// From a `[`, recognises a numeric citation `[3]`, `[1,2]`, `[4-7]`,
+/// `[1, 3-5, 9]` (digits, commas, hyphens, spaces only, ≤ 16 bytes).
+/// Returns `(byte_index_after_close, inner_start)` or `None`.
+fn citation_span(text: &str, open: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let inner = open + 1;
+    if inner >= bytes.len() {
+        return None;
+    }
+    let mut at = inner;
+    while at < bytes.len() && (bytes[at].is_ascii_digit() || matches!(bytes[at], b',' | b'-' | b' ')) && at - inner <= 16 {
+        at += 1;
+    }
+    if at == inner || at >= bytes.len() || bytes[at] != b']' {
+        return None;
+    }
+    // Must contain at least one digit (a bare `[ , ]` is not a citation).
+    if !bytes[inner..at].iter().any(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((at + 1, inner))
 }
 
 /// Role guess for v1: large single short lines are headings, page-edge
@@ -385,6 +486,7 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
 
     let mut styles: Vec<SegStyle> = Vec::new();
     let mut paragraphs = Vec::new();
+    let mut next_placeholder_id = 0u32;
     for (index, group) in groups.iter().enumerate() {
         let char_count: usize = group.iter().map(|line| line.text.chars().count()).sum();
         if char_count == 0 {
@@ -440,8 +542,9 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
             size_pt,
             style_id,
             class,
-            text: SegText::plain(
-                group.iter().map(|line| line.text).collect::<Vec<_>>().join("\n"),
+            text: SegText::with_citation_placeholders(
+                &group.iter().map(|line| line.text).collect::<Vec<_>>().join("\n"),
+                &mut next_placeholder_id,
             ),
             translation: None,
             fit: None,
@@ -522,12 +625,33 @@ impl DocIr {
                     paragraph.status = ParagraphStatus::Untranslated;
                     continue;
                 }
-                let translated = provider.translate(paragraph.id, &source);
-                if translated.trim().is_empty() {
-                    paragraph.status = ParagraphStatus::Untranslated;
-                } else {
-                    paragraph.translation = Some(SegText::plain(translated));
+                // Translate the Text segments individually; placeholders pass
+                // through untouched so citations survive verbatim.
+                let mut translated_segments = Vec::with_capacity(paragraph.text.segments.len());
+                let mut any_translation = false;
+                for (segment_index, segment) in paragraph.text.segments.iter().enumerate() {
+                    match segment {
+                        Seg::Text(text) => {
+                            let key = paragraph
+                                .id
+                                .wrapping_mul(16)
+                                .wrapping_add(segment_index as u32);
+                            let translated = provider.translate(key, text);
+                            if !translated.trim().is_empty() {
+                                any_translation = true;
+                            }
+                            translated_segments.push(Seg::Text(translated));
+                        }
+                        Seg::Placeholder(placeholder) => {
+                            translated_segments.push(Seg::Placeholder(placeholder.clone()));
+                        }
+                    }
+                }
+                if any_translation {
+                    paragraph.translation = Some(SegText { segments: translated_segments });
                     paragraph.status = ParagraphStatus::Translated;
+                } else {
+                    paragraph.status = ParagraphStatus::Untranslated;
                 }
             }
         }
@@ -862,6 +986,71 @@ mod tests {
         assert_eq!(ir.pages[0].paragraphs[2].status, ParagraphStatus::Untranslated);
         let assoc = ir.associations();
         assert_eq!(assoc.len(), 3);
+    }
+
+    #[test]
+    fn citation_placeholders_split_and_survive_translation() {
+        let mut id = 0;
+        let text = SegText::with_citation_placeholders(
+            "Prior work [1] and surveys [2, 3-5] agree; see [Smith 2020] too.",
+            &mut id,
+        );
+        // Two numeric citations carved out, in order, the rest text.
+        let placeholders: Vec<&str> = text.segments.iter().filter_map(|seg| match seg {
+            Seg::Placeholder(ph) => Some(ph.text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(placeholders, vec!["[1]", "[2, 3-5]"]);
+        assert!(matches!(text.segments.first(), Some(Seg::Text(t)) if t.starts_with("Prior work")));
+        assert!(text.segments.len() >= 5);
+        // [Smith 2020] is not a numeric citation: stays inside a Text seg.
+        assert!(text.translatable_text().contains("Smith 2020"));
+        // The display view renders the kept citations verbatim; the
+        // translatable view omits them.
+        assert!(text.display_text().contains("[1]"));
+        assert!(!text.translatable_text().contains("[1]"));
+        let mut provider = PerturbationProvider::new(3, 30, 30);
+        let mut ir = DocIr::default();
+        ir.pages.push(SemPage { index: 0, size: [612 * 1_000_000, 792 * 1_000_000], paragraphs: Vec::new() });
+        ir.pages[0].paragraphs.push(Paragraph {
+            id: 0,
+            src_page: 0,
+            blocks: vec![],
+            region: crate::Rect::new(0, 0, 100 * 1_000_000, 50 * 1_000_000),
+            size_pt: 10.0,
+            style_id: 0,
+            class: SemClass::Body,
+            text,
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+        });
+        ir.apply_translation(&mut provider);
+        let translation = ir.pages[0].paragraphs[0]
+            .translation
+            .clone()
+            .expect("translated");
+        assert_eq!(translation.segments.len(), 5);
+        // Placeholders survived verbatim, in order.
+        let kept: Vec<&str> = translation.segments.iter().filter_map(|seg| match seg {
+            Seg::Placeholder(ph) => Some(ph.text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(kept, vec!["[1]", "[2, 3-5]"]);
+        // The translated display has the citations intact.
+        assert!(translation.display_text().contains("[1]"));
+        assert!(translation.display_text().contains("[2, 3-5]"));
+    }
+
+    #[test]
+    fn citation_span_edges() {
+        assert!(citation_span("a [1] b", 2).is_some());
+        assert!(citation_span("a [1,2] b", 2).is_some());
+        assert!(citation_span("a [1, 3-5, 9] b", 2).is_some());
+        assert!(citation_span("a [Smith] b", 2).is_none());
+        assert!(citation_span("a [, ] b", 2).is_none());
+        assert!(citation_span("a [1 b", 2).is_none());
+        assert!(citation_span("a [] b", 2).is_none());
     }
 
     #[test]
