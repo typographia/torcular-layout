@@ -164,7 +164,7 @@ pub struct GlyphFlags {
 /// One glyph in PDF user space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Glyph {
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub gid: u32,
     /// Monotonic id of the `BT`/`ET` text object that emitted this glyph.
     pub text_object: u32,
@@ -172,7 +172,7 @@ pub struct Glyph {
     /// joined against the structure tree.  `None` outside marked content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcid: Option<u32>,
-    pub font: String,
+    pub font: std::sync::Arc<str>,
     pub font_size: Coord,
     pub origin: Point,
     pub advance: Point,
@@ -205,7 +205,7 @@ pub struct Glyph {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextRun {
     pub text: String,
-    pub font: String,
+    pub font: std::sync::Arc<str>,
     pub font_size: Coord,
     /// The raw text-space font size the run was set with (pdf.js
     /// textState.fontSize); a change splits the run.  Layout-only.
@@ -322,7 +322,7 @@ fn flag_overlapping_duplicates(glyphs: &mut [Glyph]) {
             if glyph.flags.actual_text || glyph.text.trim().is_empty() {
                 continue;
             }
-            let key = (glyph.font.as_str(), glyph.font_size, glyph.text.as_str());
+            let key = (glyph.font.as_ref(), glyph.font_size, glyph.text.as_ref());
             let duplicate = seen.get(&key).is_some_and(|origins| {
                 origins.iter().any(|(x, y)| {
                     (x - glyph.origin.x).abs() <= TOLERANCE
@@ -428,19 +428,19 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 // indices still point only at real glyphs.
                 run.text.push(' ');
             }
-            run.text.push_str(&glyph.text);
+            run.text.push_str(glyph.text.as_ref());
             run.advance.x += glyph.advance.x;
             run.advance.y += glyph.advance.y;
             // pdf.js's prevTextRise is the rise of the LAST painted glyph
             // (evaluator.js:3098-3102) — the anchor the EOL check compares
             // against — so the run's rise follows the walk-visible glyphs.
-            if !walk_invisible(&glyph.text) {
+            if !walk_invisible(glyph.text.as_ref()) {
                 run.rise = glyph.rise;
             }
             run.glyphs.push(index);
         } else {
             runs.push(TextRun {
-                text: glyph.text.clone(),
+                text: glyph.text.to_string(),
                 font: glyph.font.clone(),
                 font_size: glyph.font_size,
                 tfs: glyph.tfs,
@@ -980,11 +980,11 @@ mod tests {
     fn glyph(text: &str, x: i64, y: i64) -> Glyph {
         let advance = 7 * MICRO_POINTS_PER_POINT;
         Glyph {
-            text: text.to_string(),
+            text: text.into(),
             gid: 0,
             text_object: 1,
             mcid: None,
-            font: "F1".to_string(),
+            font: "F1".into(),
             font_size: 12 * MICRO_POINTS_PER_POINT,
             tfs: 12 * MICRO_POINTS_PER_POINT,
             origin: Point::new(x, y),
@@ -1206,7 +1206,7 @@ mod tests {
         ];
         let run = TextRun {
             text: " A".to_string(),
-            font: "F1".to_string(),
+            font: "F1".into(),
             font_size: 12 * m,
             tfs: 12 * m,
             text_object: 1,
@@ -1403,11 +1403,11 @@ mod gutter_split_tests {
         let m = MICRO_POINTS_PER_POINT;
         let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
             Glyph {
-                text: text.to_string(),
+                text: text.into(),
                 gid: 0,
                 text_object: 1,
                 mcid: None,
-                font: "F1".to_string(),
+                font: "F1".into(),
                 font_size: 12 * m,
                 tfs: 12 * m,
                 origin: Point::new(x, y),
