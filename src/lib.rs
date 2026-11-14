@@ -291,12 +291,25 @@ impl LayoutPage {
     /// lines with horizontal overlap.  Column analysis and reading-order
     /// repair are later slices, but the shape of the tree is fixed here.
     pub fn group(&mut self) {
+        self.group_with_duplicate_flags(true);
+    }
+
+    /// Build runs, lines and blocks without marking paint duplicates.  The
+    /// duplicate pass is only consumed by layout-diff glyph geometry; plain
+    /// text/search/translate output does not read the flag.
+    pub fn group_without_duplicate_flags(&mut self) {
+        self.group_with_duplicate_flags(false);
+    }
+
+    fn group_with_duplicate_flags(&mut self, flag_duplicates: bool) {
         self.blocks.clear();
         if self.glyphs.is_empty() {
             return;
         }
 
-        flag_overlapping_duplicates(&mut self.glyphs);
+        if flag_duplicates {
+            flag_overlapping_duplicates(&mut self.glyphs);
+        }
 
         let runs = build_runs(&self.glyphs);
         let lines = build_lines(runs, &self.glyphs);
