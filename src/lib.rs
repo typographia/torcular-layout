@@ -294,7 +294,7 @@ impl LayoutPage {
             return;
         }
 
-        self.glyphs = flag_overlapping_duplicates(std::mem::take(&mut self.glyphs));
+        flag_overlapping_duplicates(&mut self.glyphs);
 
         let runs = build_runs(&self.glyphs);
         let lines = build_lines(runs, &self.glyphs);
@@ -310,35 +310,41 @@ impl LayoutPage {
 /// `tools/layout-diff.py` uses for the T1 glyph-geometry comparison.  Dropping
 /// the copy here corrupts overlapping words that share a starting letter.
 /// `/ActualText` synthetics and whitespace are exempt.
-fn flag_overlapping_duplicates(glyphs: Vec<Glyph>) -> Vec<Glyph> {
+fn flag_overlapping_duplicates(glyphs: &mut [Glyph]) {
     const TOLERANCE: Coord = 700_000;
-    let mut kept = Vec::with_capacity(glyphs.len());
-    let mut seen: HashMap<(String, Coord, String), Vec<(Coord, Coord)>> = HashMap::new();
-    for mut glyph in glyphs {
-        if glyph.flags.actual_text || glyph.text.trim().is_empty() {
-            kept.push(glyph);
-            continue;
+    // Key by borrowed font/text slices: cloning both strings per glyph was a
+    // measurable part of text extraction.  The map is dropped before the
+    // mutable flag pass so the slices do not escape.
+    let duplicates = {
+        let mut seen: HashMap<(&str, Coord, &str), Vec<(Coord, Coord)>> = HashMap::new();
+        let mut duplicates = Vec::new();
+        for (index, glyph) in glyphs.iter().enumerate() {
+            if glyph.flags.actual_text || glyph.text.trim().is_empty() {
+                continue;
+            }
+            let key = (glyph.font.as_str(), glyph.font_size, glyph.text.as_str());
+            let duplicate = seen.get(&key).is_some_and(|origins| {
+                origins.iter().any(|(x, y)| {
+                    (x - glyph.origin.x).abs() <= TOLERANCE
+                        && (y - glyph.origin.y).abs() <= TOLERANCE
+                })
+            });
+            if duplicate {
+                // Keep the glyph for text extraction; only paint geometry is
+                // collapsed.  Dropping it here corrupts overlapping words such
+                // as "Spring"/"Summer" that share a starting letter.
+                duplicates.push(index);
+                continue;
+            }
+            seen.entry(key)
+                .or_default()
+                .push((glyph.origin.x, glyph.origin.y));
         }
-        let key = (glyph.font.clone(), glyph.font_size, glyph.text.clone());
-        let duplicate = seen.get(&key).is_some_and(|origins| {
-            origins.iter().any(|(x, y)| {
-                (x - glyph.origin.x).abs() <= TOLERANCE && (y - glyph.origin.y).abs() <= TOLERANCE
-            })
-        });
-        if duplicate {
-            // Keep the glyph for text extraction; only paint geometry is
-            // collapsed.  Dropping it here corrupts overlapping words such as
-            // "Spring"/"Summer" that share a starting letter.
-            glyph.flags.paint_duplicate = true;
-            kept.push(glyph);
-            continue;
-        }
-        seen.entry(key)
-            .or_default()
-            .push((glyph.origin.x, glyph.origin.y));
-        kept.push(glyph);
+        duplicates
+    };
+    for index in duplicates {
+        glyphs[index].flags.paint_duplicate = true;
     }
-    kept
 }
 
 fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
