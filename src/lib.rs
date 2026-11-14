@@ -4,6 +4,8 @@
 //! with y pointing up.  The viewport adapter is the only place that flips y or
 //! converts to device pixels.
 
+use std::collections::hash_map::Entry;
+
 use rustc_hash::FxHashMap;
 
 use serde::{Deserialize, Serialize};
@@ -338,20 +340,31 @@ fn flag_overlapping_duplicates(glyphs: &mut [Glyph]) {
             }
             let key = (glyph.font.as_ref(), glyph.font_size, glyph.text.as_ref());
             let (x, y) = (glyph.origin.x, glyph.origin.y);
-            let duplicate = seen.get(&key).is_some_and(|origins| origins.any_near(x, y));
+            // One hash lookup serves both the duplicate probe and the
+            // insertion; the old `get` + `entry` pair hashed every key twice.
+            let duplicate = match seen.entry(key) {
+                Entry::Occupied(mut entry) => {
+                    if entry.get().any_near(x, y) {
+                        true
+                    } else {
+                        entry.get_mut().more.push((x, y));
+                        false
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(Origins {
+                        first: (x, y),
+                        more: Vec::new(),
+                    });
+                    false
+                }
+            };
             if duplicate {
                 // Keep the glyph for text extraction; only paint geometry is
                 // collapsed.  Dropping it here corrupts overlapping words such
                 // as "Spring"/"Summer" that share a starting letter.
                 duplicates.push(index);
-                continue;
             }
-            seen.entry(key)
-                .and_modify(|origins| origins.more.push((x, y)))
-                .or_insert(Origins {
-                    first: (x, y),
-                    more: Vec::new(),
-                });
         }
         duplicates
     };
