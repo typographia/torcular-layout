@@ -502,7 +502,11 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 vertical: glyph.vertical,
                 rise: glyph.rise,
                 orientation,
-                glyphs: vec![index],
+                glyphs: {
+                    let mut glyphs = Vec::with_capacity(8);
+                    glyphs.push(index);
+                    glyphs
+                },
                 pending_space: false,
             });
         }
