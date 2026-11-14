@@ -312,23 +312,33 @@ impl LayoutPage {
 /// `/ActualText` synthetics and whitespace are exempt.
 fn flag_overlapping_duplicates(glyphs: &mut [Glyph]) {
     const TOLERANCE: Coord = 700_000;
+    // Most keys have one origin; keep it inline so only characters that
+    // really recur at different positions allocate a list.
+    struct Origins {
+        first: (Coord, Coord),
+        more: Vec<(Coord, Coord)>,
+    }
+    impl Origins {
+        fn any_near(&self, x: Coord, y: Coord) -> bool {
+            let near = |(ox, oy): &(Coord, Coord)| {
+                (ox - x).abs() <= TOLERANCE && (oy - y).abs() <= TOLERANCE
+            };
+            near(&self.first) || self.more.iter().any(near)
+        }
+    }
     // Key by borrowed font/text slices: cloning both strings per glyph was a
     // measurable part of text extraction.  The map is dropped before the
     // mutable flag pass so the slices do not escape.
     let duplicates = {
-        let mut seen: FxHashMap<(&str, Coord, &str), Vec<(Coord, Coord)>> = FxHashMap::default();
+        let mut seen: FxHashMap<(&str, Coord, &str), Origins> = FxHashMap::default();
         let mut duplicates = Vec::new();
         for (index, glyph) in glyphs.iter().enumerate() {
-            if glyph.flags.actual_text || glyph.text.trim().is_empty() {
+            if glyph.flags.actual_text || is_blank(&glyph.text) {
                 continue;
             }
             let key = (glyph.font.as_ref(), glyph.font_size, glyph.text.as_ref());
-            let duplicate = seen.get(&key).is_some_and(|origins| {
-                origins.iter().any(|(x, y)| {
-                    (x - glyph.origin.x).abs() <= TOLERANCE
-                        && (y - glyph.origin.y).abs() <= TOLERANCE
-                })
-            });
+            let (x, y) = (glyph.origin.x, glyph.origin.y);
+            let duplicate = seen.get(&key).is_some_and(|origins| origins.any_near(x, y));
             if duplicate {
                 // Keep the glyph for text extraction; only paint geometry is
                 // collapsed.  Dropping it here corrupts overlapping words such
@@ -337,13 +347,25 @@ fn flag_overlapping_duplicates(glyphs: &mut [Glyph]) {
                 continue;
             }
             seen.entry(key)
-                .or_default()
-                .push((glyph.origin.x, glyph.origin.y));
+                .and_modify(|origins| origins.more.push((x, y)))
+                .or_insert(Origins {
+                    first: (x, y),
+                    more: Vec::new(),
+                });
         }
         duplicates
     };
     for index in duplicates {
         glyphs[index].flags.paint_duplicate = true;
+    }
+}
+
+/// ASCII fast path for `text.trim().is_empty()`.
+fn is_blank(text: &str) -> bool {
+    if text.is_ascii() {
+        text.bytes().all(|byte| byte.is_ascii_whitespace())
+    } else {
+        text.chars().all(char::is_whitespace)
     }
 }
 
@@ -365,9 +387,9 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
         // (buildTextContentItem: `if (category.isZeroWidthDiacritic)`,
         // evaluator.js:3040 — a combining mark neither splits the chunk
         // nor updates the anchor, wherever a Td painted it).
-        let is_zero_width_mark =
-            unicode_bidi::bidi_class(glyph.text.chars().next().unwrap_or(' '))
-                == unicode_bidi::BidiClass::NSM;
+        let first_char = glyph.text.chars().next().unwrap_or(' ');
+        let is_zero_width_mark = !first_char.is_ascii()
+            && unicode_bidi::bidi_class(first_char) == unicode_bidi::BidiClass::NSM;
         let continues = match runs.last_mut() {
             Some(run)
                 if run.font == glyph.font
@@ -411,7 +433,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                             ws_before,
                             glyph,
                             &mut synthetic_space,
-                            run.text.ends_with(char::is_whitespace),
+                            ends_with_whitespace(&run.text),
                         ),
                         None => false,
                     }
@@ -601,32 +623,35 @@ fn run_visual_projection(run: &TextRun, axis: (f64, f64), glyphs: &[Glyph]) -> i
     run.glyphs
         .iter()
         .filter_map(|index| glyphs.get(*index))
-        .find(|glyph| !glyph.text.trim().is_empty())
+        .find(|glyph| !is_blank(&glyph.text))
         .map_or_else(
             || axis_projection(run.origin, axis),
             |glyph| axis_projection(glyph.origin, axis),
         )
 }
 
-fn logical_line_text(text: &str) -> String {
+fn logical_line_text(text: String) -> String {
     // 兼容模式（pdfjs-bidi feature）：pdf.js 的遗留 bidi 算法逐位对齐
     // T1 文本 oracle；默认路径 = unicode_bidi 的现代 UAX#9。
     #[cfg(feature = "pdfjs-bidi")]
     {
-        return crate::pdfjs_bidi::reorder(text);
+        return crate::pdfjs_bidi::reorder(&text);
     }
 
     #[cfg(not(feature = "pdfjs-bidi"))]
     {
         use unicode_bidi::{bidi_class, BidiClass, BidiInfo};
 
-        if !text
-            .chars()
-            .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
+        // ASCII has no right-to-left classes; skip the char table walk for
+        // ordinary Latin runs.
+        if text.is_ascii()
+            || !text
+                .chars()
+                .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
         {
-            return text.to_string();
+            return text;
         }
-        let bidi = BidiInfo::new(text, None);
+        let bidi = BidiInfo::new(&text, None);
         bidi.paragraphs
             .iter()
             .map(|paragraph| bidi.reorder_line(paragraph, paragraph.range.clone()))
@@ -808,15 +833,13 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         // for equal projections.
         let axis = run_axis(line.runs.first().expect("line holds runs"));
         line.runs
-            .sort_by_key(|run| run_visual_projection(run, axis, glyphs));
-        line.mcids = line
-            .runs
-            .iter()
-            .filter_map(|run| run.mcid)
-            .collect::<Vec<u32>>();
+            .sort_by_cached_key(|run| run_visual_projection(run, axis, glyphs));
+        line.mcids.clear();
+        line.mcids
+            .extend(line.runs.iter().filter_map(|run| run.mcid));
         line.mcids.dedup();
         let visual = join_runs_with_spaces(&line.runs, glyphs);
-        line.text = logical_line_text(&visual);
+        line.text = logical_line_text(visual);
     }
 
     lines
@@ -834,7 +857,33 @@ enum LineDecision {
 /// Unicode Cf (format) category that pdf.js's SpecialCharRegExp routes to
 /// format marks (generated from Unicode 15; 21 ranges).
 fn walk_invisible(text: &str) -> bool {
+    // Every ASCII character is visible except the whitespace set, which is
+    // word-for-word the same as `char::is_whitespace` there.
+    if text.is_ascii() {
+        return text.bytes().all(|byte| byte.is_ascii_whitespace());
+    }
     text.chars().all(|ch| ch.is_whitespace() || matches!(ch, '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'))
+}
+
+/// `text.starts_with(char::is_whitespace)` with an ASCII byte fast path.
+fn starts_with_whitespace(text: &str) -> bool {
+    match text.as_bytes().first() {
+        Some(byte) if byte.is_ascii() => byte.is_ascii_whitespace(),
+        Some(_) => text.chars().next().is_some_and(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// `text.ends_with(char::is_whitespace)` with an ASCII byte fast path.
+fn ends_with_whitespace(text: &str) -> bool {
+    match text.as_bytes().last() {
+        Some(byte) if byte.is_ascii() => byte.is_ascii_whitespace(),
+        Some(_) => text
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace),
+        None => false,
+    }
 }
 
 fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
@@ -896,7 +945,9 @@ fn mcids_disjoint(a: &[u32], b: &[u32]) -> bool {
 /// nothing for ordinary text; very large gaps are layout joins (column
 /// continuations), not missing spaces, and stay unspaced.
 fn join_runs_with_spaces(runs: &[TextRun], glyphs: &[Glyph]) -> String {
-    let mut text = String::new();
+    let mut text = String::with_capacity(
+        runs.iter().map(|run| run.text.len() + 1).sum::<usize>(),
+    );
     for (index, run) in runs.iter().enumerate() {
         if index > 0 {
             let previous = &runs[index - 1];
@@ -911,8 +962,8 @@ fn join_runs_with_spaces(runs: &[TextRun], glyphs: &[Glyph]) -> String {
             // fragments ('D = log c') and issue19971's bullet gap (0.14 x
             // size) both come from this.
             let bounded = gap > (size as f64 * 0.102) as Coord;
-            let ends_space = previous.text.ends_with(|ch: char| ch.is_whitespace());
-            let starts_space = run.text.starts_with(|ch: char| ch.is_whitespace());
+            let ends_space = ends_with_whitespace(&previous.text);
+            let starts_space = starts_with_whitespace(&run.text);
             if bounded && !ends_space && !starts_space && !text.ends_with(' ') {
                 text.push(' ');
             }
@@ -1278,8 +1329,8 @@ mod tests {
 
     #[test]
     fn visual_rtl_text_is_reordered_to_logical_order() {
-        assert_eq!(logical_line_text("םולש"), "שלום");
-        assert_eq!(logical_line_text("abc"), "abc");
+        assert_eq!(logical_line_text("םולש".to_string()), "שלום");
+        assert_eq!(logical_line_text("abc".to_string()), "abc");
     }
 
     #[test]
