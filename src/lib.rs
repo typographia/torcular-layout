@@ -378,7 +378,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
     // become synthetic word spaces (addFakeSpaces).  This granularity is
     // what the oracle's item-level x-sort assumes: a kern pair inside one
     // chunk keeps paint order while items across a line are x-ordered.
-    let mut runs: Vec<TextRun> = Vec::new();
+    let mut runs: Vec<TextRun> = Vec::with_capacity(glyphs.len() / 8 + 1);
     for (index, glyph) in glyphs.iter().enumerate() {
         let axis = glyph_axis(glyph);
         let orientation = axis_orientation(axis);
@@ -461,8 +461,10 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
             }
             run.glyphs.push(index);
         } else {
+            let mut text = String::with_capacity(16);
+            text.push_str(&glyph.text);
             runs.push(TextRun {
-                text: glyph.text.to_string(),
+                text,
                 font: glyph.font.clone(),
                 font_size: glyph.font_size,
                 tfs: glyph.tfs,
@@ -669,7 +671,7 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
     // hasEOL, so line partitions match the text oracle by construction.
     const NEGATIVE_SPACE_MAX: f64 = 0.2; // evaluator.js:2550
 
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = Vec::with_capacity(runs.len() / 2 + 1);
     let mut current: Option<Line> = None;
     // A whitespace/format-mark run was skipped on the current line: the
     // next run that continues this line joins with a word space.
