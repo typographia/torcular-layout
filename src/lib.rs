@@ -516,14 +516,8 @@ fn continues_chunk(
     synthetic_space: &mut bool,
     trailing_space: bool,
 ) -> bool {
-    let size_h = (anchor.trm[0] as f64)
-        .hypot(anchor.trm[1] as f64)
-        .abs()
-        .max(1_000.0);
-    let height = (anchor.trm[2] as f64)
-        .hypot(anchor.trm[3] as f64)
-        .abs()
-        .max(1_000.0);
+    let size_h = column_length(anchor.trm[0] as f64, anchor.trm[1] as f64).max(1_000.0);
+    let height = column_length(anchor.trm[2] as f64, anchor.trm[3] as f64).max(1_000.0);
     let advance_x = ((glyph.origin.x - (anchor.origin.x + anchor.pen.x)) as f64 * axis.0
         + (glyph.origin.y - (anchor.origin.y + anchor.pen.y)) as f64 * axis.1)
         as Coord;
@@ -575,13 +569,22 @@ fn follows_advance(run: &TextRun, glyph: &Glyph) -> bool {
         && (glyph.origin.y - expected_y).abs() <= tolerance
 }
 
+/// Magnitude of a matrix column; `hypot(a, 0)` is exactly `|a|`.
+fn column_length(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        a.abs()
+    } else {
+        a.hypot(b)
+    }
+}
+
 fn glyph_axis(glyph: &Glyph) -> (f64, f64) {
     if glyph.vertical {
         return (0.0, -1.0);
     }
     let a = glyph.trm[0] as f64;
     let b = glyph.trm[1] as f64;
-    let length = a.hypot(b);
+    let length = column_length(a, b);
     if length <= f64::EPSILON {
         (1.0, 0.0)
     } else {
@@ -734,8 +737,8 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
                         .find_map(|&index| glyphs.get(index).filter(|g| !walk_invisible(&g.text)))
                         .map(|g| {
                             (
-                                (g.trm[0] as f64).hypot(g.trm[1] as f64).abs().max(1_000.0),
-                                (g.trm[2] as f64).hypot(g.trm[3] as f64).abs().max(1_000.0),
+                                column_length(g.trm[0] as f64, g.trm[1] as f64).max(1_000.0),
+                                column_length(g.trm[2] as f64, g.trm[3] as f64).max(1_000.0),
                             )
                         })
                         .unwrap_or_else(|| {
