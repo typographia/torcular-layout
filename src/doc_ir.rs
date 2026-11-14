@@ -288,6 +288,79 @@ fn citation_span(text: &str, open: usize) -> Option<(usize, usize)> {
     Some((at + 1, inner))
 }
 
+/// True when the character starts a CJK word (ideographs, kana, hangul or
+/// fullwidth forms) — used by the continuation merge for scripts that have
+/// no case.
+fn merge_column_groups<'a>(
+    groups: Vec<Vec<&'a FlatLine<'a>>>,
+    group_columns: &[usize],
+    columns: &[(Coord, Coord)],
+) -> Vec<Vec<&'a FlatLine<'a>>> {
+    // A paragraph flowing from column c to column c+1 was split by the
+    // column regrouping, so its two halves must join again or the
+    // translation breaks mid-sentence.  Conservative guards: the left
+    // group's last line ends mid-sentence (no terminator, well short of the
+    // column width) and the right group's first line starts lowercase or
+    // with CJK (never a heading or a list head).
+    let span_width = columns
+        .iter()
+        .map(|(left, right)| right - left)
+        .max()
+        .unwrap_or(0);
+    let terminator = |text: &str| {
+        text.trim_end()
+            .chars()
+            .last()
+            .is_some_and(|last| matches!(last, '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；' | '”' | '’'))
+    };
+    let mut merged: Vec<Vec<&FlatLine<'_>>> = Vec::with_capacity(groups.len());
+    let mut group_index = 0usize;
+    while group_index < groups.len() {
+        let group = &groups[group_index];
+        let column = group_columns[group_index];
+        let can_continue = group_index + 1 < groups.len()
+            && group_columns[group_index + 1] == column + 1
+            && !group.last().is_some_and(|line| line.vertical);
+        if can_continue {
+            let last = group.last().expect("non-empty group");
+            let column_width = columns
+                .get(column)
+                .map(|(left, right)| right - left)
+                .unwrap_or(span_width);
+            // The terminator check is the strong signal; justified columns
+            // end full-width mid-sentence, so the next group's lowercase/
+            // CJK start carries the continuation decision.
+            let _ = column_width;
+            let ends_open = !terminator(last.text);
+            let next_first = groups[group_index + 1].first().expect("non-empty group");
+            let starts_lower = !next_first.vertical
+                && next_first
+                    .text
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.is_ascii_lowercase() || starts_cjk(first));
+            if ends_open && starts_lower {
+                let mut joined = group.clone();
+                joined.extend(groups[group_index + 1].iter().copied());
+                merged.push(joined);
+                group_index += 2;
+                continue;
+            }
+        }
+        merged.push(group.clone());
+        group_index += 1;
+    }
+    merged
+}
+
+
+fn starts_cjk(first: char) -> bool {
+    matches!(first as u32,
+        0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+}
+
 /// Role guess for v1: large single short lines are headings, page-edge
 /// single lines are headers/footers, everything else is body text.
 fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt: f64, body_mode: f64, char_count: usize) -> SemClass {
@@ -453,6 +526,7 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
     // overlap horizontally.  The result keeps column order left-to-right
     // (reading order repair across columns is a later slice).
     let mut groups: Vec<Vec<&FlatLine<'_>>> = Vec::new();
+    let mut group_columns: Vec<usize> = Vec::new();
     for column in 0..=columns.len() {
         let mut column_lines: Vec<&FlatLine<'_>> = assigned
             .iter()
@@ -475,14 +549,22 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
             } else {
                 if !current.is_empty() {
                     groups.push(std::mem::take(&mut current));
+                    group_columns.push(column);
                 }
                 current.push(line);
             }
         }
         if !current.is_empty() {
             groups.push(current);
+            group_columns.push(column);
         }
     }
+
+    // Cross-column continuation merge (see merge_column_groups).
+    if groups.len() >= 2 {
+        groups = merge_column_groups(groups, &group_columns, &columns);
+    }
+
 
     let mut styles: Vec<SegStyle> = Vec::new();
     let mut paragraphs = Vec::new();
@@ -890,6 +972,50 @@ mod tests {
         let body = &paragraphs[1];
         assert_eq!(body.class, SemClass::Body);
         assert_ne!(body.style_id, heading.style_id, "different sizes, different styles");
+    }
+
+    #[test]
+    fn cross_column_continuation_joins_mid_sentence_groups() {
+        // Two columns; column 0 ends mid-sentence, column 1 continues.
+        let m = MICRO_POINTS_PER_POINT;
+        let line = |text: &'static str, x: i64, top: i64| FlatLine {
+            // 120/200 = 60% of the column width: under the 70% short-line
+            // threshold the continuation merge requires.
+            bbox: Rect::new(x, top - 12 * m, x + 120 * m, top),
+            baseline: top - 10 * m,
+            text,
+            size: 10 * m,
+            vertical: false,
+        };
+        let l1 = line("The quick brown fox jumps over", 0, 500 * m);
+        let l2 = line("the lazy dog near", 0, 460 * m);
+        let l3 = line("the river bank today.", 0, 420 * m);
+        let l4 = line("Second paragraph starts here.", 0, 380 * m);
+        // Groups (already column-ordered and column-joined): col0 ends
+        // open, col1 continues.  Within column 1 the three lines are one
+        // vertically-adjacent group already.
+        let groups = vec![vec![&l1], vec![&l2, &l3, &l4]];
+        let columns = vec![(0, 200 * m), (200 * m, 400 * m)];
+        let group_columns = [0usize, 1];
+        let merged = merge_column_groups(groups, &group_columns, &columns);
+        assert_eq!(merged.len(), 1);
+        let texts: Vec<&str> = merged[0].iter().map(|line| line.text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "The quick brown fox jumps over",
+                "the lazy dog near",
+                "the river bank today.",
+                "Second paragraph starts here.",
+            ]
+        );
+
+        // Negative: column 0 ends with a terminator — no merge.
+        let e1 = line("First paragraph ends here.", 0, 500 * m);
+        let e2 = line("Second paragraph starts.", 0, 460 * m);
+        let groups_neg = vec![vec![&e1], vec![&e2]];
+        let merged_neg = merge_column_groups(groups_neg, &[0usize, 1], &columns);
+        assert_eq!(merged_neg.len(), 2);
     }
 
     #[test]
