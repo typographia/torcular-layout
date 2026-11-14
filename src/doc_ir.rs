@@ -387,7 +387,22 @@ struct FlatLine<'a> {
     baseline: crate::Coord,
     text: &'a str,
     size: crate::Coord,
+    font: String,
     vertical: bool,
+}
+
+/// One source line of a paragraph, kept for re-emission in the original
+/// typography (padding continuation pages draw these with the original
+/// font resources and baselines instead of the output font).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceLine {
+    pub text: String,
+    /// Line-left x and baseline y, in points (page space).
+    pub x_pt: f64,
+    pub baseline_pt: f64,
+    /// The source font's resource name (page /Resources /Font key).
+    pub font: String,
+    pub size_pt: f64,
 }
 
 /// Detects vertical text columns from the x-projection of line boxes.
@@ -460,7 +475,21 @@ fn column_of(center: crate::Coord, columns: &[(crate::Coord, crate::Coord)], wid
 /// vertically adjacent lines in one column join into a paragraph, the
 /// region is the group's bounding box and the style is the modal
 /// (font, size) of its runs.
-pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (Vec<Paragraph>, Vec<SegStyle>) {
+pub fn build_paragraphs_with_styles(
+    page: &LayoutPage,
+    page_height_pt: f64,
+) -> (Vec<Paragraph>, Vec<SegStyle>) {
+    let (paragraphs, styles, _) = build_paragraphs_full(page, page_height_pt);
+    (paragraphs, styles)
+}
+
+/// The full builder: paragraphs, the shared style pool and, aligned with
+/// the paragraph order, each paragraph's source lines in original
+/// typography.
+pub fn build_paragraphs_full(
+    page: &LayoutPage,
+    page_height_pt: f64,
+) -> (Vec<Paragraph>, Vec<SegStyle>, Vec<Vec<SourceLine>>) {
     // The body-size mode: the most common (rounded) size across all runs on
     // the page, used by the heading heuristic.
     let mut size_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
@@ -493,12 +522,13 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
                 baseline: line.baseline,
                 text: line.text.as_str(),
                 size: line.runs.first().map(|run| run.font_size).unwrap_or(0),
+                font: line.runs.first().map(|run| run.font.clone()).unwrap_or_default(),
                 vertical: line.runs.first().is_some_and(|run| run.vertical),
             });
         }
     }
     if lines.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
 
     // Column split: unmark vertical lines so they never inform the
@@ -568,6 +598,7 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
 
     let mut styles: Vec<SegStyle> = Vec::new();
     let mut paragraphs = Vec::new();
+    let mut paragraph_lines: Vec<Vec<SourceLine>> = Vec::new();
     let mut next_placeholder_id = 0u32;
     for (index, group) in groups.iter().enumerate() {
         let char_count: usize = group.iter().map(|line| line.text.chars().count()).sum();
@@ -616,6 +647,18 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
             body_mode,
             char_count,
         );
+        paragraph_lines.push(
+            group
+                .iter()
+                .map(|line| SourceLine {
+                    text: line.text.to_string(),
+                    x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
+                    baseline_pt: line.baseline as f64 / MICRO_POINTS_PER_POINT as f64,
+                    font: line.font.clone(),
+                    size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
+                })
+                .collect(),
+        );
         paragraphs.push(Paragraph {
             id: index as u32,
             src_page: page.page,
@@ -633,7 +676,7 @@ pub fn build_paragraphs_with_styles(page: &LayoutPage, page_height_pt: f64) -> (
             status: ParagraphStatus::Pending,
         });
     }
-    (paragraphs, styles)
+    (paragraphs, styles, paragraph_lines)
 }
 
 /// The v1 entry point: paragraphs only, styles internal.
@@ -653,7 +696,7 @@ impl DocIr {
                 .get(page.page as usize)
                 .copied()
                 .unwrap_or(792.0);
-            let (mut paragraphs, page_styles) = build_paragraphs_with_styles(page, height);
+            let (mut paragraphs, page_styles, _page_lines) = build_paragraphs_full(page, height);
             styles_for_page = page_styles;
             for paragraph in &mut paragraphs {
                 // Re-key the paragraph to the document-wide style pool.
@@ -985,6 +1028,7 @@ mod tests {
             baseline: top - 10 * m,
             text,
             size: 10 * m,
+            font: "F1".to_string(),
             vertical: false,
         };
         let l1 = line("The quick brown fox jumps over", 0, 500 * m);
