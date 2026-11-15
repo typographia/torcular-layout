@@ -609,9 +609,10 @@ pub struct Line {
     pub run_start: u32,
     /// Number of consecutive runs on this line.
     pub run_len: u32,
-    /// Marked-content ids of the runs on this line, in run order, deduped.
-    /// Joins against the structure tree for roles and alternative text.
-    pub mcids: Vec<u32>,
+    /// Marked-content ids of this line: a range into `LayoutPage::mcids`,
+    /// in run order and deduped.
+    pub mcid_start: u32,
+    pub mcid_len: u32,
     /// Line text in logical order.  RTL visual runs are reordered with the
     /// Unicode Bidirectional Algorithm; LTR text is left as painted.
     pub text: String,
@@ -638,6 +639,8 @@ pub struct LayoutPage {
     pub blocks: Vec<Block>,
     /// All line runs in line order; `Line` stores a contiguous range.
     pub runs: Vec<TextRun>,
+    /// All line marked-content ids in line order; `Line` stores a range.
+    pub mcids: Vec<u32>,
     /// Parallel paint data; empty in text-only mode.
     pub paint: Vec<GlyphPaint>,
     /// Interned glyph texts for this page; `Glyph::text` indexes this.
@@ -691,8 +694,8 @@ struct LineSer<'a> {
     orientation: i32,
     bbox: Rect,
     runs: &'a [TextRun],
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    mcids: &'a Vec<u32>,
+    #[serde(skip_serializing_if = "<[u32]>::is_empty")]
+    mcids: &'a [u32],
     text: &'a str,
 }
 
@@ -774,7 +777,7 @@ impl Serialize for LayoutPage {
                         orientation: line.orientation,
                         bbox: line.bbox,
                         runs: self.line_runs(line),
-                        mcids: &line.mcids,
+                        mcids: self.line_mcids(line),
                         text: &line.text,
                     })
                     .collect(),
@@ -804,6 +807,7 @@ impl LayoutPage {
             bboxes: Vec::new(),
             blocks: Vec::new(),
             runs: Vec::new(),
+            mcids: Vec::new(),
             paint: Vec::new(),
             texts: Vec::new(),
             fonts: Vec::new(),
@@ -869,6 +873,12 @@ impl LayoutPage {
     pub fn line_runs<'a>(&'a self, line: &Line) -> &'a [TextRun] {
         let start = line.run_start as usize;
         &self.runs[start..start + line.run_len as usize]
+    }
+
+    /// The marked-content ids of one line.
+    pub fn line_mcids<'a>(&'a self, line: &Line) -> &'a [u32] {
+        let start = line.mcid_start as usize;
+        &self.mcids[start..start + line.mcid_len as usize]
     }
 
     /// Resolve a glyph's text.  Inline scalars are copied into a one-char
@@ -974,6 +984,7 @@ impl LayoutPage {
         self.bboxes.clear();
         self.blocks.clear();
         self.runs.clear();
+        self.mcids.clear();
         self.paint.clear();
         self.texts.clear();
         self.fonts.clear();
@@ -1015,9 +1026,10 @@ impl LayoutPage {
 
         let table = self.table();
         let runs = build_runs(&table, &self.fonts, !build_line_text);
-        let (lines, runs) = build_lines(runs, &table, build_line_text);
+        let (lines, runs, mcids) = build_lines(runs, &table, build_line_text);
         self.runs = runs;
-        self.blocks = build_blocks(lines);
+        self.mcids = mcids;
+        self.blocks = build_blocks(lines, &self.mcids);
     }
 
     /// Test-only convenience: install materialized glyphs into compact storage.
@@ -1587,7 +1599,7 @@ fn build_lines(
     runs: Vec<TextRun>,
     table: &GlyphTable<'_>,
     build_line_text: bool,
-) -> (Vec<Line>, Vec<TextRun>) {
+) -> (Vec<Line>, Vec<TextRun>, Vec<u32>) {
     // pdf.js architecture (evaluator.js compareWithLastPosition + the four
     // appendEOL conditions): runs walk in PAINT ORDER; each run either
     // continues the current line or starts a new one, decided by jump
@@ -1599,6 +1611,7 @@ fn build_lines(
 
     let mut lines: Vec<Line> = Vec::with_capacity(runs.len() / 2 + 1);
     let mut all_runs: Vec<TextRun> = Vec::with_capacity(runs.len());
+    let mut all_mcids: Vec<u32> = Vec::new();
     let mut current: Option<Line> = None;
     // A whitespace/format-mark run was skipped on the current line: the
     // next run that continues this line joins with a word space.
@@ -1733,7 +1746,6 @@ fn build_lines(
                 if let Some(line) = current.take() {
                     lines.push(line);
                 }
-                let mcid = run.mcid;
                 let orientation = run.orientation;
                 let run_start = all_runs.len() as u32;
                 let mut run = run;
@@ -1745,7 +1757,8 @@ fn build_lines(
                     bbox,
                     run_start,
                     run_len: 1,
-                    mcids: mcid.into_iter().collect(),
+                    mcid_start: 0,
+                    mcid_len: 0,
                     text: String::new(),
                 });
             }
@@ -1778,17 +1791,21 @@ fn build_lines(
             run_visual_projection(a, axis, table)
                 .cmp(&run_visual_projection(b, axis, table))
         });
-        line.mcids.clear();
-        line.mcids
-            .extend(line_runs.iter().filter_map(|run| run.mcid));
-        line.mcids.dedup();
+        let mcid_start = all_mcids.len();
+        for id in line_runs.iter().filter_map(|run| run.mcid) {
+            if !all_mcids[mcid_start..].contains(&id) {
+                all_mcids.push(id);
+            }
+        }
+        line.mcid_start = mcid_start as u32;
+        line.mcid_len = (all_mcids.len() - mcid_start) as u32;
         if build_line_text {
             let visual = join_runs_with_spaces(line_runs, table);
             line.text = logical_line_text(visual);
         }
     }
 
-    (lines, all_runs)
+    (lines, all_runs, all_mcids)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1839,7 +1856,7 @@ fn ends_with_whitespace(text: &str) -> bool {
     }
 }
 
-fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
+fn build_blocks(lines: Vec<Line>, mcids: &[u32]) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     for line in lines {
         let line_height = line.bbox.height().max(1);
@@ -1858,7 +1875,7 @@ fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
             // marked-content ids never share a block even when the geometry
             // would merge them.  Lines without marked content (untagged
             // documents) keep the purely geometric behaviour.
-            if mcids_disjoint(&last.mcids, &line.mcids) {
+            if mcids_disjoint(line_mcids(last, mcids), line_mcids(&line, mcids)) {
                 continue;
             }
             let score = gap.abs();
@@ -1881,6 +1898,11 @@ fn build_blocks(lines: Vec<Line>) -> Vec<Block> {
         }
     }
     blocks
+}
+
+fn line_mcids<'a>(line: &Line, mcids: &'a [u32]) -> &'a [u32] {
+    let start = line.mcid_start as usize;
+    &mcids[start..start + line.mcid_len as usize]
 }
 
 /// True when two mcid sets are both non-empty and share no id: the lines
@@ -2042,8 +2064,8 @@ mod tests {
         page.set_glyphs(vec![heading, body]);
         page.group();
         assert_eq!(page.blocks.len(), 2, "the structure boundary splits blocks");
-        assert_eq!(page.blocks[0].lines[0].mcids, vec![0]);
-        assert_eq!(page.blocks[1].lines[0].mcids, vec![1]);
+        assert_eq!(page.line_mcids(&page.blocks[0].lines[0]), &[0]);
+        assert_eq!(page.line_mcids(&page.blocks[1].lines[0]), &[1]);
     }
 
     #[test]
@@ -2066,7 +2088,7 @@ mod tests {
         assert_eq!(runs.len(), 2, "the boundary splits the run");
         assert_eq!(runs[0].mcid, Some(0));
         assert_eq!(runs[1].mcid, Some(1));
-        assert_eq!(lines[0].mcids, vec![0, 1]);
+        assert_eq!(page.line_mcids(&lines[0]), &[0, 1]);
     }
 
     fn rotated_glyph(text: &str, x: i64, y: i64, orientation: (i64, i64)) -> Glyph {
