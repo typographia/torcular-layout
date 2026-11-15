@@ -487,7 +487,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
             }
             run.glyphs.push(index);
         } else {
-            let mut text = String::with_capacity(16);
+            let mut text = String::with_capacity(128);
             text.push_str(&glyph.text);
             runs.push(TextRun {
                 text,
@@ -503,7 +503,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                 rise: glyph.rise,
                 orientation,
                 glyphs: {
-                    let mut glyphs = Vec::with_capacity(8);
+                    let mut glyphs = Vec::with_capacity(64);
                     glyphs.push(index);
                     glyphs
                 },
