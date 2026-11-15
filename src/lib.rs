@@ -1774,7 +1774,10 @@ fn build_lines(
         let end = start + line.run_len as usize;
         let line_runs = &mut all_runs[start..end];
         let axis = run_axis(line_runs.first().expect("line holds runs"));
-        line_runs.sort_by_cached_key(|run| run_visual_projection(run, axis, table));
+        line_runs.sort_by(|a, b| {
+            run_visual_projection(a, axis, table)
+                .cmp(&run_visual_projection(b, axis, table))
+        });
         line.mcids.clear();
         line.mcids
             .extend(line_runs.iter().filter_map(|run| run.mcid));
