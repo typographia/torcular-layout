@@ -175,6 +175,14 @@ pub struct GlyphFlags {
     pub paint_duplicate: bool,
 }
 
+/// Paint-only geometry kept in a parallel array so text extraction can skip
+/// it (and the loose box transform) while layout dumps keep the full data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlyphPaint {
+    pub bbox_loose: Rect,
+    pub render_mode: u8,
+}
+
 /// One glyph in PDF user space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph {
@@ -201,8 +209,6 @@ pub struct Glyph {
     /// The full text rendering matrix `[a b c d e f]`, in micro-points.
     pub trm: [Coord; 6],
     pub bbox_tight: Rect,
-    pub bbox_loose: Rect,
-    pub render_mode: u8,
     pub dir: TextDirection,
     pub vertical: bool,
     /// Text rise (Ts) in device micro-points, excluded from the
@@ -289,6 +295,8 @@ pub struct LayoutPage {
     pub page_box: PageBox,
     pub glyphs: Vec<Glyph>,
     pub blocks: Vec<Block>,
+    /// Parallel paint data; empty in text-only mode.
+    pub paint: Vec<GlyphPaint>,
     /// Interned glyph texts for this page; `Glyph::text` indexes this.
     pub texts: Vec<std::sync::Arc<str>>,
     /// Interned font names for this page; `Glyph::font` indexes this.
@@ -342,25 +350,32 @@ impl Serialize for LayoutPage {
         let glyphs = self
             .glyphs
             .iter()
-            .map(|glyph| GlyphSer {
-                text: match glyph.text {
-                    GlyphText::Char(ch) => TextSer::Char(ch),
-                    GlyphText::Id(id) => TextSer::Str(checked_text(&self.texts, id)),
-                },
-                gid: glyph.gid,
-                text_object: glyph.text_object,
-                mcid: glyph.mcid,
-                font: self.font(glyph),
-                font_size: glyph.font_size,
-                origin: glyph.origin,
-                advance: glyph.advance,
-                trm: glyph.trm,
-                bbox_tight: glyph.bbox_tight,
-                bbox_loose: glyph.bbox_loose,
-                render_mode: glyph.render_mode,
-                dir: glyph.dir,
-                vertical: glyph.vertical,
-                flags: glyph.flags,
+            .enumerate()
+            .map(|(index, glyph)| {
+                let paint = self.paint.get(index).copied().unwrap_or(GlyphPaint {
+                    bbox_loose: glyph.bbox_tight,
+                    render_mode: 0,
+                });
+                GlyphSer {
+                    text: match glyph.text {
+                        GlyphText::Char(ch) => TextSer::Char(ch),
+                        GlyphText::Id(id) => TextSer::Str(checked_text(&self.texts, id)),
+                    },
+                    gid: glyph.gid,
+                    text_object: glyph.text_object,
+                    mcid: glyph.mcid,
+                    font: self.font(glyph),
+                    font_size: glyph.font_size,
+                    origin: glyph.origin,
+                    advance: glyph.advance,
+                    trm: glyph.trm,
+                    bbox_tight: glyph.bbox_tight,
+                    bbox_loose: paint.bbox_loose,
+                    render_mode: paint.render_mode,
+                    dir: glyph.dir,
+                    vertical: glyph.vertical,
+                    flags: glyph.flags,
+                }
             })
             .collect();
         LayoutPageSer {
@@ -380,6 +395,7 @@ impl LayoutPage {
             page_box,
             glyphs: Vec::new(),
             blocks: Vec::new(),
+            paint: Vec::new(),
             texts: Vec::new(),
             fonts: Vec::new(),
         }
@@ -448,6 +464,7 @@ impl LayoutPage {
         self.page_box = page_box;
         self.glyphs.clear();
         self.blocks.clear();
+        self.paint.clear();
         self.texts.clear();
         self.fonts.clear();
     }
@@ -1475,13 +1492,6 @@ mod tests {
                 x + advance,
                 y + 8 * MICRO_POINTS_PER_POINT,
             ),
-            bbox_loose: Rect::new(
-                x,
-                y - 2 * MICRO_POINTS_PER_POINT,
-                x + advance,
-                y + 9 * MICRO_POINTS_PER_POINT,
-            ),
-            render_mode: 0,
             dir: TextDirection::Ltr,
             vertical: false,
             flags: GlyphFlags::default(),
@@ -1499,7 +1509,6 @@ mod tests {
             x + 8 * MICRO_POINTS_PER_POINT,
             y,
         );
-        glyph.bbox_loose = glyph.bbox_tight;
         glyph
     }
 
@@ -1608,7 +1617,6 @@ mod tests {
         glyph.advance = Point::new(advance, 0);
         glyph.trm = [size * m, 0, 0, size * m, x, y];
         glyph.bbox_tight = Rect::new(x, y - 2 * m, x + advance, y + 8 * m);
-        glyph.bbox_loose = Rect::new(x, y - 2 * m, x + advance, y + 9 * m);
         glyph
     }
 
@@ -1889,8 +1897,6 @@ mod gutter_split_tests {
                 rise: 0,
                 trm: [12 * m, 0, 0, 12 * m, x, y],
                 bbox_tight: Rect::new(x, y - 2 * m, x + 10 * m, y + 8 * m),
-                bbox_loose: Rect::new(x, y - 2 * m, x + 10 * m, y + 9 * m),
-                render_mode: 0,
                 dir: TextDirection::Ltr,
                 vertical: false,
                 flags: GlyphFlags::default(),
