@@ -175,24 +175,29 @@ pub struct GlyphFlags {
     pub paint_duplicate: bool,
 }
 
-/// Paint-only geometry kept in a parallel array so text extraction can skip
-/// it (and the loose box transform) while layout dumps keep the full data.
+/// Side-table fields that text extraction, search and rendering never read:
+/// the loose paint box, render mode, glyph id and the rendering-matrix
+/// translation.  A layout dump keeps the parallel vector; the hot paths leave
+/// it empty.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GlyphPaint {
     pub bbox_loose: Rect,
     pub render_mode: u8,
+    pub gid: u32,
+    pub trm_e: Coord,
+    pub trm_f: Coord,
 }
 
 /// One glyph in PDF user space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph {
     pub text: GlyphText,
-    pub gid: u32,
     /// Monotonic id of the `BT`/`ET` text object that emitted this glyph.
     pub text_object: u32,
     /// Marked-content id of the enclosing `/P <</MCID ..>> BDC .. EMC` span,
-    /// joined against the structure tree.  `None` outside marked content.
-    pub mcid: Option<u32>,
+    /// joined against the structure tree.  Zero outside marked content;
+    /// otherwise the MCID plus one, so the common case stays one word.
+    pub mcid: u32,
     pub font: FontId,
     pub font_size: Coord,
     pub origin: Point,
@@ -206,8 +211,10 @@ pub struct Glyph {
     /// comparison anchor (evaluator.js:3098-3111).  Layout-only; the
     /// line walk and the run-gap join anchor on this, not on `advance`.
     pub pen: Point,
-    /// The full text rendering matrix `[a b c d e f]`, in micro-points.
-    pub trm: [Coord; 6],
+    /// The linear part `[a b c d]` of the text rendering matrix, in
+    /// micro-points.  The translation lives in [`GlyphPaint`] because only
+    /// the layout dump serializes it.
+    pub trm: [Coord; 4],
     pub bbox_tight: Rect,
     pub dir: TextDirection,
     pub vertical: bool,
@@ -217,22 +224,34 @@ pub struct Glyph {
     pub flags: GlyphFlags,
 }
 
+/// The sentinel that marks "no marked-content id" in [`Glyph::mcid`].
+pub const NO_MCID: u32 = 0;
+
+impl Glyph {
+    /// The enclosing marked-content id, or `None` outside marked content.
+    pub fn mcid(&self) -> Option<u32> {
+        (self.mcid != NO_MCID).then(|| self.mcid - 1)
+    }
+
+    /// Store an optional marked-content id in the compact encoding.
+    pub fn set_mcid(&mut self, mcid: Option<u32>) {
+        self.mcid = mcid.map_or(NO_MCID, |id| id.saturating_add(1));
+    }
+}
+
 /// A run of glyphs sharing one font, size, direction and writing mode.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextRun {
     pub text: String,
-    #[serde(skip)]
     pub font_id: FontId,
     pub font: std::sync::Arc<str>,
     pub font_size: Coord,
     /// The raw text-space font size the run was set with (pdf.js
     /// textState.fontSize); a change splits the run.  Layout-only.
-    #[serde(default, skip_serializing)]
     pub tfs: Coord,
     pub text_object: u32,
     /// Marked-content id shared by every glyph of the run; structure
     /// boundaries split runs.  `None` outside marked content.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcid: Option<u32>,
     pub origin: Point,
     pub advance: Point,
@@ -243,25 +262,94 @@ pub struct TextRun {
     /// 180 = right-to-left, 270 = top-to-bottom.  Vertical writing mode is
     /// normalised to 90 so a vertical line has one consistent axis.
     pub orientation: i32,
-    pub glyphs: Vec<usize>,
+    /// First index into `LayoutPage::glyphs`; the run is a contiguous slice.
+    pub glyph_start: u32,
+    /// Number of consecutive glyphs in the run.
+    pub glyph_len: u32,
     /// The run follows a walk-invisible (pure whitespace/format-mark) run
     /// on the same line: the join inserts a word space before its text,
     /// mirroring pdf.js's saveLastChar conversion of a skipped whitespace
     /// glyph (evaluator.js:3033-3049).  Not part of the interchange data.
-    #[serde(default, skip_serializing)]
     pub pending_space: bool,
     /// Synthetic TJ spaces before the glyph at each bit position (only when
     /// `compact`).  Two u64s cover 128 glyphs; longer runs materialize `text`.
-    #[serde(skip)]
     pub spaces: [u64; 2],
     /// Text consumers that read glyphs directly leave `text` empty and use
     /// these sparse-space bits instead of copying every run into a String.
-    #[serde(skip)]
     pub compact: bool,
 }
 
+#[derive(Serialize)]
+struct TextRunSer<'a> {
+    text: &'a str,
+    font: &'a str,
+    font_size: Coord,
+    text_object: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcid: Option<u32>,
+    origin: Point,
+    advance: Point,
+    dir: TextDirection,
+    vertical: bool,
+    rise: Coord,
+    orientation: i32,
+    glyphs: GlyphRangeSer,
+}
+
+struct GlyphRangeSer {
+    start: u32,
+    len: u32,
+}
+
+impl Serialize for GlyphRangeSer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.start as usize..(self.start + self.len) as usize)
+    }
+}
+
+impl Serialize for TextRun {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TextRunSer {
+            text: &self.text,
+            font: &self.font,
+            font_size: self.font_size,
+            text_object: self.text_object,
+            mcid: self.mcid,
+            origin: self.origin,
+            advance: self.advance,
+            dir: self.dir,
+            vertical: self.vertical,
+            rise: self.rise,
+            orientation: self.orientation,
+            glyphs: GlyphRangeSer {
+                start: self.glyph_start,
+                len: self.glyph_len,
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TextRun {
+    /// The contiguous glyph indices covered by this run.
+    pub fn glyphs(&self) -> std::ops::Range<usize> {
+        let start = self.glyph_start as usize;
+        start..start + self.glyph_len as usize
+    }
+
+    /// Number of glyphs in the run.
+    pub fn glyph_count(&self) -> usize {
+        self.glyph_len as usize
+    }
+
+    /// Glyph index at `position` within the run.
+    pub fn glyph_at(&self, position: usize) -> usize {
+        self.glyph_start as usize + position
+    }
+}
+
 /// A line of text sharing one baseline.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Line {
     /// Projection of the line origin on the normal to its writing axis.
     /// For 0° text this is y; for 90° text it is x.
@@ -280,7 +368,7 @@ pub struct Line {
 }
 
 /// A paragraph-like block in reading order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Block {
     pub reading_order: u32,
     pub bbox: Rect,
@@ -355,20 +443,30 @@ impl Serialize for LayoutPage {
                 let paint = self.paint.get(index).copied().unwrap_or(GlyphPaint {
                     bbox_loose: glyph.bbox_tight,
                     render_mode: 0,
+                    gid: 0,
+                    trm_e: glyph.origin.x,
+                    trm_f: glyph.origin.y,
                 });
                 GlyphSer {
                     text: match glyph.text {
                         GlyphText::Char(ch) => TextSer::Char(ch),
                         GlyphText::Id(id) => TextSer::Str(checked_text(&self.texts, id)),
                     },
-                    gid: glyph.gid,
+                    gid: paint.gid,
                     text_object: glyph.text_object,
-                    mcid: glyph.mcid,
+                    mcid: glyph.mcid(),
                     font: self.font(glyph),
                     font_size: glyph.font_size,
                     origin: glyph.origin,
                     advance: glyph.advance,
-                    trm: glyph.trm,
+                    trm: [
+                        glyph.trm[0],
+                        glyph.trm[1],
+                        glyph.trm[2],
+                        glyph.trm[3],
+                        paint.trm_e,
+                        paint.trm_f,
+                    ],
                     bbox_tight: glyph.bbox_tight,
                     bbox_loose: paint.bbox_loose,
                     render_mode: paint.render_mode,
@@ -441,11 +539,11 @@ impl LayoutPage {
             push(&run.text);
             return;
         }
-        for (position, index) in run.glyphs.iter().enumerate() {
+        for (position, index) in run.glyphs().enumerate() {
             if position < 128 && run.spaces[position / 64] & (1u64 << (position % 64)) != 0 {
                 push(" ");
             }
-            if let Some(glyph) = self.glyphs.get(*index) {
+            if let Some(glyph) = self.glyphs.get(index) {
                 match glyph.text {
                     GlyphText::Char(ch) => {
                         let mut buffer = [0u8; 4];
@@ -718,7 +816,7 @@ fn build_runs(
                     && run.vertical == glyph.vertical
                     && run.dir == glyph.dir
                     && run.orientation == orientation
-                    && run.mcid == glyph.mcid =>
+                    && run.mcid == glyph.mcid() =>
             {
                 if is_zero_width_mark {
                     // Combining marks join unconditionally and leave the
@@ -737,19 +835,20 @@ fn build_runs(
                     // shouldAddWhitepsace (evaluator.js:2524-2530): the
                     // last two consumed chars are non-whitespace followed
                     // by whitespace.
-                    let ws_before = match run.glyphs.as_slice() {
-                        [.., second_last, last] => {
-                            glyphs.get(*last).is_some_and(|g| glyph_invisible(texts, g))
-                                && glyphs
-                                    .get(*second_last)
-                                    .is_some_and(|g| !glyph_invisible(texts, g))
-                        }
-                        _ => false,
+                    let ws_before = if run.glyph_len >= 2 {
+                        let last = run.glyph_at(run.glyph_count() - 1);
+                        let second_last = last - 1;
+                        glyphs.get(last).is_some_and(|g| glyph_invisible(texts, g))
+                            && glyphs
+                                .get(second_last)
+                                .is_some_and(|g| !glyph_invisible(texts, g))
+                    } else {
+                        false
                     };
                     let trailing_space = if compact_text && run.compact {
-                        run.glyphs
-                            .last()
-                            .and_then(|index| glyphs.get(*index))
+                        (run.glyph_len > 0)
+                            .then(|| run.glyph_at(run.glyph_count() - 1))
+                            .and_then(|index| glyphs.get(index))
                             .is_some_and(|last| glyph_ends_with_space(texts, last))
                     } else {
                         ends_with_whitespace(&run.text)
@@ -780,7 +879,7 @@ fn build_runs(
                 // the text layer.  Compact runs record the position; full
                 // runs keep the space in `text` immediately.
                 if compact_text && run.compact {
-                    let position = run.glyphs.len();
+                    let position = run.glyph_count();
                     if position < 128 {
                         run.spaces[position / 64] |= 1u64 << (position % 64);
                     } else {
@@ -802,7 +901,8 @@ fn build_runs(
             if !glyph_invisible(texts, glyph) {
                 run.rise = glyph.rise;
             }
-            run.glyphs.push(index);
+            debug_assert_eq!(index, run.glyph_at(run.glyph_count()));
+            run.glyph_len += 1;
         } else {
             let mut text = String::new();
             if !compact_text {
@@ -825,18 +925,15 @@ fn build_runs(
                 font_size: glyph.font_size,
                 tfs: glyph.tfs,
                 text_object: glyph.text_object,
-                mcid: glyph.mcid,
+                mcid: glyph.mcid(),
                 origin: glyph.origin,
                 advance: glyph.advance,
                 dir: glyph.dir,
                 vertical: glyph.vertical,
                 rise: glyph.rise,
                 orientation,
-                glyphs: {
-                    let mut glyphs = Vec::with_capacity(64);
-                    glyphs.push(index);
-                    glyphs
-                },
+                glyph_start: index as u32,
+                glyph_len: 1,
                 pending_space: false,
                 spaces: [0; 2],
                 compact: compact_text,
@@ -851,12 +948,12 @@ fn materialize_run_text(
     glyphs: &[Glyph],
     texts: &[std::sync::Arc<str>],
 ) {
-    let mut text = String::with_capacity(run.glyphs.len() * 2 + 8);
-    for (position, index) in run.glyphs.iter().enumerate() {
+    let mut text = String::with_capacity(run.glyph_count() * 2 + 8);
+    for (position, index) in run.glyphs().enumerate() {
         if position < 128 && run.spaces[position / 64] & (1u64 << (position % 64)) != 0 {
             text.push(' ');
         }
-        if let Some(glyph) = glyphs.get(*index) {
+        if let Some(glyph) = glyphs.get(index) {
             push_glyph_text(texts, glyph, &mut text);
         }
     }
@@ -866,9 +963,9 @@ fn materialize_run_text(
 
 fn run_invisible(run: &TextRun, glyphs: &[Glyph], texts: &[std::sync::Arc<str>]) -> bool {
     if run.compact {
-        return run.glyphs.iter().all(|index| {
+        return run.glyphs().all(|index| {
             glyphs
-                .get(*index)
+                .get(index)
                 .is_none_or(|glyph| glyph_invisible(texts, glyph))
         });
     }
@@ -883,7 +980,7 @@ fn last_visible_glyph<'a>(
     glyphs: &'a [Glyph],
     texts: &[std::sync::Arc<str>],
 ) -> Option<&'a Glyph> {
-    run.glyphs.iter().rev().find_map(|&index| {
+    run.glyphs().rev().find_map(|index| {
         glyphs
             .get(index)
             .filter(|glyph| !glyph_invisible(texts, glyph))
@@ -1034,9 +1131,8 @@ fn run_visual_projection(
     glyphs: &[Glyph],
     texts: &[std::sync::Arc<str>],
 ) -> i64 {
-    run.glyphs
-        .iter()
-        .filter_map(|index| glyphs.get(*index))
+    run.glyphs()
+        .filter_map(|index| glyphs.get(index))
         .find(|glyph| !glyph_is_blank(texts, glyph))
         .map_or_else(
             || axis_projection(run.origin, axis),
@@ -1145,10 +1241,9 @@ fn build_lines(
                     // hypot(trm[2], trm[3]), the horizontal scale =
                     // hypot(trm[0], trm[1]) — never from the incoming glyph.
                     let (size_h, height) = last
-                        .glyphs
-                        .iter()
+                        .glyphs()
                         .rev()
-                        .find_map(|&index| {
+                        .find_map(|index| {
                             glyphs
                                 .get(index)
                                 .filter(|g| !glyph_invisible(texts, g))
@@ -1415,10 +1510,9 @@ fn join_runs_with_spaces(
 }
 
 fn run_anchor(run: &TextRun, glyphs: &[Glyph], texts: &[std::sync::Arc<str>]) -> Point {
-    run.glyphs
-        .iter()
+    run.glyphs()
         .rev()
-        .find_map(|&index| {
+        .find_map(|index| {
             let glyph = glyphs.get(index)?;
             (!glyph_invisible(texts, glyph))
                 .then(|| Point::new(glyph.origin.x + glyph.pen.x, glyph.origin.y + glyph.pen.y))
@@ -1429,8 +1523,8 @@ fn run_anchor(run: &TextRun, glyphs: &[Glyph], texts: &[std::sync::Arc<str>]) ->
 fn run_bbox(run: &TextRun, glyphs: &[Glyph]) -> Rect {
     let mut bbox = Rect::ZERO;
     let mut first = true;
-    for index in &run.glyphs {
-        if let Some(glyph) = glyphs.get(*index) {
+    for index in run.glyphs() {
+        if let Some(glyph) = glyphs.get(index) {
             bbox = if first {
                 first = false;
                 glyph.bbox_tight
@@ -1468,9 +1562,8 @@ mod tests {
         let advance = 7 * MICRO_POINTS_PER_POINT;
         Glyph {
             text: GlyphText::Id(test_intern_text(text)),
-            gid: 0,
             text_object: 1,
-            mcid: None,
+            mcid: NO_MCID,
             font: test_intern_font("F1"),
             font_size: 12 * MICRO_POINTS_PER_POINT,
             tfs: 12 * MICRO_POINTS_PER_POINT,
@@ -1483,8 +1576,6 @@ mod tests {
                 0,
                 0,
                 12 * MICRO_POINTS_PER_POINT,
-                x,
-                y,
             ],
             bbox_tight: Rect::new(
                 x,
@@ -1519,9 +1610,9 @@ mod tests {
         // structure boundary wins and each becomes its own block.
         let m = MICRO_POINTS_PER_POINT;
         let mut heading = glyph("Heading", 100 * m, 300 * m);
-        heading.mcid = Some(0);
+        heading.set_mcid(Some(0));
         let mut body = glyph("Body text runs here", 100 * m, 282 * m);
-        body.mcid = Some(1);
+        body.set_mcid(Some(1));
         let mut page = LayoutPage::new(0, Default::default());
         page.glyphs = vec![heading, body];
         page.group();
@@ -1537,9 +1628,9 @@ mod tests {
         // parts and carries both ids for the structure-tree join.
         let m = MICRO_POINTS_PER_POINT;
         let mut first = glyph("A", 100 * m, 200 * m);
-        first.mcid = Some(0);
+        first.set_mcid(Some(0));
         let mut second = glyph("B", 107 * m, 200 * m);
-        second.mcid = Some(1);
+        second.set_mcid(Some(1));
         let mut page = LayoutPage::new(0, Default::default());
         page.glyphs = vec![first, second];
         page.group();
@@ -1560,8 +1651,6 @@ mod tests {
             b * MICRO_POINTS_PER_POINT,
             -b * MICRO_POINTS_PER_POINT,
             a * MICRO_POINTS_PER_POINT,
-            x,
-            y,
         ];
         glyph.advance = Point::new(
             a * 7 * MICRO_POINTS_PER_POINT,
@@ -1615,7 +1704,7 @@ mod tests {
         glyph.font_size = size * m;
         glyph.tfs = size * m;
         glyph.advance = Point::new(advance, 0);
-        glyph.trm = [size * m, 0, 0, size * m, x, y];
+        glyph.trm = [size * m, 0, 0, size * m];
         glyph.bbox_tight = Rect::new(x, y - 2 * m, x + advance, y + 8 * m);
         glyph
     }
@@ -1696,7 +1785,8 @@ mod tests {
             vertical: false,
             rise: 0,
             orientation: 0,
-            glyphs: vec![0, 1],
+            glyph_start: 0,
+            glyph_len: 2,
             pending_space: false,
             spaces: [0; 2],
             compact: false,
@@ -1705,7 +1795,8 @@ mod tests {
             text: "B".to_string(),
             origin: Point::new(130 * m, 200 * m),
             advance: Point::new(7 * m, 0),
-            glyphs: vec![2],
+            glyph_start: 2,
+            glyph_len: 1,
             ..run.clone()
         };
 
@@ -1885,9 +1976,8 @@ mod gutter_split_tests {
         let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
             Glyph {
                 text: GlyphText::Id(test_intern_text(text)),
-                gid: 0,
                 text_object: 1,
-                mcid: None,
+                mcid: NO_MCID,
                 font: test_intern_font("F1"),
                 font_size: 12 * m,
                 tfs: 12 * m,
@@ -1895,7 +1985,7 @@ mod gutter_split_tests {
                 advance: Point::new(10 * m, 0),
                 pen: Point::new(10 * m, 0),
                 rise: 0,
-                trm: [12 * m, 0, 0, 12 * m, x, y],
+                trm: [12 * m, 0, 0, 12 * m],
                 bbox_tight: Rect::new(x, y - 2 * m, x + 10 * m, y + 8 * m),
                 dir: TextDirection::Ltr,
                 vertical: false,
