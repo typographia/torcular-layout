@@ -283,6 +283,15 @@ impl LayoutPage {
         }
     }
 
+    /// Clears this page for reuse while retaining the glyph/block vector
+    /// capacities across pages of a document scan.
+    pub fn reset(&mut self, page: u32, page_box: PageBox) {
+        self.page = page;
+        self.page_box = page_box;
+        self.glyphs.clear();
+        self.blocks.clear();
+    }
+
     /// Groups glyphs into runs, lines and blocks.
     ///
     /// This is the first, deliberately simple pass: a run is a sequence of
@@ -291,17 +300,23 @@ impl LayoutPage {
     /// lines with horizontal overlap.  Column analysis and reading-order
     /// repair are later slices, but the shape of the tree is fixed here.
     pub fn group(&mut self) {
-        self.group_with_duplicate_flags(true);
+        self.group_with_options(true, true);
     }
 
     /// Build runs, lines and blocks without marking paint duplicates.  The
     /// duplicate pass is only consumed by layout-diff glyph geometry; plain
     /// text/search/translate output does not read the flag.
     pub fn group_without_duplicate_flags(&mut self) {
-        self.group_with_duplicate_flags(false);
+        self.group_with_options(false, true);
     }
 
-    fn group_with_duplicate_flags(&mut self, flag_duplicates: bool) {
+    /// Grouping for line-text consumers that read runs directly: skip the
+    /// duplicate pass and the per-line joined `Line::text`.
+    pub fn group_for_text(&mut self) {
+        self.group_with_options(false, false);
+    }
+
+    fn group_with_options(&mut self, flag_duplicates: bool, build_line_text: bool) {
         self.blocks.clear();
         if self.glyphs.is_empty() {
             return;
@@ -312,7 +327,7 @@ impl LayoutPage {
         }
 
         let runs = build_runs(&self.glyphs);
-        let lines = build_lines(runs, &self.glyphs);
+        let lines = build_lines(runs, &self.glyphs, build_line_text);
         self.blocks = build_blocks(lines);
     }
 }
@@ -631,6 +646,13 @@ fn run_axis(run: &TextRun) -> (f64, f64) {
 }
 
 fn axis_orientation(axis: (f64, f64)) -> i32 {
+    // Most text is axis-aligned; avoid atan2 for those columns.
+    if axis.1 == 0.0 && axis.0.is_finite() {
+        return if axis.0 >= 0.0 { 0 } else { 180 };
+    }
+    if axis.0 == 0.0 && axis.1.is_finite() {
+        return if axis.1 > 0.0 { 90 } else { -90 };
+    }
     let degrees = axis.1.atan2(axis.0).to_degrees().round();
     if degrees == -180.0 {
         180
@@ -694,7 +716,11 @@ fn logical_line_text(text: String) -> String {
     }
 }
 
-fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
+fn build_lines(
+    runs: Vec<TextRun>,
+    glyphs: &[Glyph],
+    build_line_text: bool,
+) -> Vec<Line> {
     // pdf.js architecture (evaluator.js compareWithLastPosition + the four
     // appendEOL conditions): runs walk in PAINT ORDER; each run either
     // continues the current line or starts a new one, decided by jump
@@ -873,8 +899,10 @@ fn build_lines(runs: Vec<TextRun>, glyphs: &[Glyph]) -> Vec<Line> {
         line.mcids
             .extend(line.runs.iter().filter_map(|run| run.mcid));
         line.mcids.dedup();
-        let visual = join_runs_with_spaces(&line.runs, glyphs);
-        line.text = logical_line_text(visual);
+        if build_line_text {
+            let visual = join_runs_with_spaces(&line.runs, glyphs);
+            line.text = logical_line_text(visual);
+        }
     }
 
     lines
