@@ -271,9 +271,50 @@ pub struct GlyphStyle {
     pub tfs: i32,
     pub rise: i32,
     pub vertical: bool,
+    /// `[size_h, size_v, axis_x, axis_y]` as f64 bit patterns.  Computed once
+    /// per style so grouping does not repeat hypot/normalization per glyph.
+    pub metric_bits: [u64; 4],
 }
 
 impl GlyphStyle {
+    pub fn compute_metrics(trm: [Coord; 4], vertical: bool) -> [u64; 4] {
+        let a = trm[0] as f64;
+        let b = trm[1] as f64;
+        let size_h = column_length(a, b);
+        let size_v = column_length(trm[2] as f64, trm[3] as f64);
+        let axis = if vertical {
+            (0.0, -1.0)
+        } else if size_h <= f64::EPSILON {
+            (1.0, 0.0)
+        } else {
+            (a / size_h, b / size_h)
+        };
+        [
+            size_h.to_bits(),
+            size_v.to_bits(),
+            axis.0.to_bits(),
+            axis.1.to_bits(),
+        ]
+    }
+
+    #[inline]
+    pub fn size_h(&self) -> f64 {
+        f64::from_bits(self.metric_bits[0])
+    }
+
+    #[inline]
+    pub fn size_v(&self) -> f64 {
+        f64::from_bits(self.metric_bits[1])
+    }
+
+    #[inline]
+    pub fn axis(&self) -> (f64, f64) {
+        (
+            f64::from_bits(self.metric_bits[2]),
+            f64::from_bits(self.metric_bits[3]),
+        )
+    }
+
     pub fn mcid(&self) -> Option<u32> {
         (self.mcid != NO_MCID).then(|| self.mcid - 1)
     }
@@ -1005,6 +1046,7 @@ impl LayoutPage {
                 tfs: clamp_i32(glyph.tfs),
                 rise: clamp_i32(glyph.rise),
                 vertical: glyph.vertical,
+                metric_bits: GlyphStyle::compute_metrics(glyph.trm, glyph.vertical),
             };
             let style_id = self.intern_style(style);
             let origin = self.compact_origin(glyph.origin);
@@ -1255,7 +1297,7 @@ fn build_runs(
         let style = cached_style;
         let origin = table.origin(index);
         let advance = table.advance(index);
-        let axis = glyph_axis(style, style.vertical);
+        let axis = style.axis();
         let orientation = axis_orientation(axis);
         let mut synthetic_space = false;
         let first_char = glyph_first_char(texts, glyph.text);
@@ -1426,8 +1468,8 @@ fn continues_chunk(
     let anchor_origin = table.origin(anchor);
     let anchor_pen = table.pen(anchor);
     let glyph_origin = table.origin(glyph);
-    let size_h = column_length(anchor_style.trm[0] as f64, anchor_style.trm[1] as f64).max(1_000.0);
-    let height = column_length(anchor_style.trm[2] as f64, anchor_style.trm[3] as f64).max(1_000.0);
+    let size_h = anchor_style.size_h().max(1_000.0);
+    let height = anchor_style.size_v().max(1_000.0);
     let advance_x = ((glyph_origin.x - (anchor_origin.x + anchor_pen.x)) as f64 * axis.0
         + (glyph_origin.y - (anchor_origin.y + anchor_pen.y)) as f64 * axis.1)
         as Coord;
@@ -1471,20 +1513,6 @@ fn column_length(a: f64, b: f64) -> f64 {
         a.abs()
     } else {
         a.hypot(b)
-    }
-}
-
-fn glyph_axis(style: &GlyphStyle, vertical: bool) -> (f64, f64) {
-    if vertical {
-        return (0.0, -1.0);
-    }
-    let a = style.trm[0] as f64;
-    let b = style.trm[1] as f64;
-    let length = column_length(a, b);
-    if length <= f64::EPSILON {
-        (1.0, 0.0)
-    } else {
-        (a / length, b / length)
     }
 }
 
@@ -1649,10 +1677,7 @@ fn build_lines(
                         })
                         .map(|g| {
                             let style = &table.styles[g.style as usize];
-                            (
-                                column_length(style.trm[0] as f64, style.trm[1] as f64).max(1_000.0),
-                                column_length(style.trm[2] as f64, style.trm[3] as f64).max(1_000.0),
-                            )
+                            (style.size_h().max(1_000.0), style.size_v().max(1_000.0))
                         })
                         .unwrap_or_else(|| {
                             let s = last.font_size.abs().max(1_000) as f64;
