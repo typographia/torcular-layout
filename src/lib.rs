@@ -234,6 +234,14 @@ pub struct TextRun {
     /// glyph (evaluator.js:3033-3049).  Not part of the interchange data.
     #[serde(default, skip_serializing)]
     pub pending_space: bool,
+    /// Synthetic TJ spaces before the glyph at each bit position (only when
+    /// `compact`).  Two u64s cover 128 glyphs; longer runs materialize `text`.
+    #[serde(skip)]
+    pub spaces: [u64; 2],
+    /// Text consumers that read glyphs directly leave `text` empty and use
+    /// these sparse-space bits instead of copying every run into a String.
+    #[serde(skip)]
+    pub compact: bool,
 }
 
 /// A line of text sharing one baseline.
@@ -283,6 +291,33 @@ impl LayoutPage {
         }
     }
 
+    /// Materialize one run's text.  Compact text-mode runs resolve their
+    /// glyph range lazily; layout-mode runs return their owned string.
+    pub fn run_text<'a>(&'a self, run: &'a TextRun) -> std::borrow::Cow<'a, str> {
+        if !run.compact {
+            return std::borrow::Cow::Borrowed(&run.text);
+        }
+        let mut text = String::new();
+        self.for_each_run_text(run, |piece| text.push_str(piece));
+        std::borrow::Cow::Owned(text)
+    }
+
+    /// Feed a run's text pieces (synthetic spaces and glyph texts) in order.
+    pub fn for_each_run_text(&self, run: &TextRun, mut push: impl FnMut(&str)) {
+        if !run.compact {
+            push(&run.text);
+            return;
+        }
+        for (position, index) in run.glyphs.iter().enumerate() {
+            if position < 128 && run.spaces[position / 64] & (1u64 << (position % 64)) != 0 {
+                push(" ");
+            }
+            if let Some(glyph) = self.glyphs.get(*index) {
+                push(glyph.text.as_ref());
+            }
+        }
+    }
+
     /// Clears this page for reuse while retaining the glyph/block vector
     /// capacities across pages of a document scan.
     pub fn reset(&mut self, page: u32, page_box: PageBox) {
@@ -326,7 +361,7 @@ impl LayoutPage {
             flag_overlapping_duplicates(&mut self.glyphs);
         }
 
-        let runs = build_runs(&self.glyphs);
+        let runs = build_runs(&self.glyphs, !build_line_text);
         let lines = build_lines(runs, &self.glyphs, build_line_text);
         self.blocks = build_blocks(lines);
     }
@@ -410,7 +445,7 @@ fn is_blank(text: &str) -> bool {
     }
 }
 
-fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
+fn build_runs(glyphs: &[Glyph], compact_text: bool) -> Vec<TextRun> {
     // pdf.js chunk semantics (evaluator.js buildTextContentItem): a text
     // run is the pdf.js textContent item — it splits only when the style
     // changes, on a backward jump past -0.2 x font size, or on a vertical
@@ -466,6 +501,14 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                         }
                         _ => false,
                     };
+                    let trailing_space = if compact_text && run.compact {
+                        run.glyphs
+                            .last()
+                            .and_then(|index| glyphs.get(*index))
+                            .is_some_and(|last| ends_with_whitespace(&last.text))
+                    } else {
+                        ends_with_whitespace(&run.text)
+                    };
                     match last_visible_glyph(run, glyphs) {
                         Some(anchor) => continues_chunk(
                             run.dir,
@@ -474,7 +517,7 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                             ws_before,
                             glyph,
                             &mut synthetic_space,
-                            ends_with_whitespace(&run.text),
+                            trailing_space,
                         ),
                         None => false,
                     }
@@ -487,11 +530,23 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
             let run = runs.last_mut().expect("checked above");
             if synthetic_space {
                 // A TJ gap is not a PDF glyph, but it is a word break in
-                // the text layer.  Keep it in the run text; the glyph
-                // indices still point only at real glyphs.
-                run.text.push(' ');
+                // the text layer.  Compact runs record the position; full
+                // runs keep the space in `text` immediately.
+                if compact_text && run.compact {
+                    let position = run.glyphs.len();
+                    if position < 128 {
+                        run.spaces[position / 64] |= 1u64 << (position % 64);
+                    } else {
+                        materialize_run_text(run, glyphs);
+                        run.text.push(' ');
+                    }
+                } else {
+                    run.text.push(' ');
+                }
             }
-            run.text.push_str(glyph.text.as_ref());
+            if !compact_text || !run.compact {
+                run.text.push_str(glyph.text.as_ref());
+            }
             run.advance.x += glyph.advance.x;
             run.advance.y += glyph.advance.y;
             // pdf.js's prevTextRise is the rise of the LAST painted glyph
@@ -502,8 +557,11 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
             }
             run.glyphs.push(index);
         } else {
-            let mut text = String::with_capacity(128);
-            text.push_str(&glyph.text);
+            let mut text = String::new();
+            if !compact_text {
+                text = String::with_capacity(128);
+                text.push_str(&glyph.text);
+            }
             runs.push(TextRun {
                 text,
                 font: glyph.font.clone(),
@@ -523,10 +581,36 @@ fn build_runs(glyphs: &[Glyph]) -> Vec<TextRun> {
                     glyphs
                 },
                 pending_space: false,
+                spaces: [0; 2],
+                compact: compact_text,
             });
         }
     }
     runs
+}
+
+fn materialize_run_text(run: &mut TextRun, glyphs: &[Glyph]) {
+    let mut text = String::with_capacity(run.glyphs.len() * 2 + 8);
+    for (position, index) in run.glyphs.iter().enumerate() {
+        if position < 128 && run.spaces[position / 64] & (1u64 << (position % 64)) != 0 {
+            text.push(' ');
+        }
+        if let Some(glyph) = glyphs.get(*index) {
+            text.push_str(glyph.text.as_ref());
+        }
+    }
+    run.text = text;
+    run.compact = false;
+}
+
+fn run_invisible(run: &TextRun, glyphs: &[Glyph]) -> bool {
+    if run.compact {
+        return run
+            .glyphs
+            .iter()
+            .all(|index| glyphs.get(*index).is_none_or(|glyph| walk_invisible(&glyph.text)));
+    }
+    walk_invisible(&run.text)
 }
 
 /// The last walk-visible glyph of a run — pdf.js's prevTransform anchor
@@ -746,7 +830,7 @@ fn build_lines(
         // cursor (:3033-3049) — neither updates prevTransform, so a
         // literal \n or \r painted at an unrelated position never breaks
         // a line.  A run made entirely of such glyphs is walk-invisible.
-        if walk_invisible(&run.text) {
+        if run_invisible(&run, glyphs) {
             ws_pending = true;
             continue;
         }
@@ -1333,6 +1417,8 @@ mod tests {
             orientation: 0,
             glyphs: vec![0, 1],
             pending_space: false,
+            spaces: [0; 2],
+            compact: false,
         };
         let other = TextRun {
             text: "B".to_string(),
@@ -1578,3 +1664,4 @@ mod gutter_split_tests {
         );
     }
 }
+
