@@ -335,8 +335,6 @@ pub struct GlyphCompact {
     pub advance: [Coord; 2],
     /// Pen minus advance.
     pub pen_delta: [Coord; 2],
-    /// Tight box relative to the glyph origin: left, bottom, right, top.
-    pub bbox_delta: [Coord; 4],
     /// Index into `LayoutPage::styles`.
     pub style: u32,
     pub dir: TextDirection,
@@ -390,6 +388,7 @@ pub struct GlyphView<'a> {
 pub struct GlyphTable<'a> {
     pub glyphs: &'a [GlyphCompact],
     pub styles: &'a [GlyphStyle],
+    pub bboxes: &'a [Rect],
     pub texts: &'a [std::sync::Arc<str>],
     pub origin_base: Point,
 }
@@ -439,14 +438,7 @@ impl<'a> GlyphTable<'a> {
 
     #[inline]
     pub fn bbox_tight(&self, index: usize) -> Rect {
-        let delta = self.glyphs[index].bbox_delta;
-        let origin = self.origin(index);
-        Rect::new(
-            origin.x.wrapping_add(delta[0]),
-            origin.y.wrapping_add(delta[1]),
-            origin.x.wrapping_add(delta[2]),
-            origin.y.wrapping_add(delta[3]),
-        )
+        self.bboxes[index]
     }
 
     #[inline]
@@ -641,6 +633,8 @@ pub struct LayoutPage {
     pub page_box: PageBox,
     /// Compact per-glyph records; constant fields are page style entries.
     pub glyphs: Vec<GlyphCompact>,
+    /// Tight glyph boxes, parallel to `glyphs`.
+    pub bboxes: Vec<Rect>,
     pub blocks: Vec<Block>,
     /// All line runs in line order; `Line` stores a contiguous range.
     pub runs: Vec<TextRun>,
@@ -807,6 +801,7 @@ impl LayoutPage {
             page,
             page_box,
             glyphs: Vec::new(),
+            bboxes: Vec::new(),
             blocks: Vec::new(),
             runs: Vec::new(),
             paint: Vec::new(),
@@ -823,6 +818,7 @@ impl LayoutPage {
         GlyphTable {
             glyphs: &self.glyphs,
             styles: &self.styles,
+            bboxes: &self.bboxes,
             texts: &self.texts,
             origin_base: self.origin_base,
         }
@@ -866,14 +862,7 @@ impl LayoutPage {
 
     #[inline]
     pub fn glyph_bbox(&self, index: usize) -> Rect {
-        let delta = self.glyphs[index].bbox_delta;
-        let origin = self.glyph_origin(index);
-        Rect::new(
-            origin.x.wrapping_add(delta[0]),
-            origin.y.wrapping_add(delta[1]),
-            origin.x.wrapping_add(delta[2]),
-            origin.y.wrapping_add(delta[3]),
-        )
+        self.bboxes[index]
     }
 
     /// The contiguous runs of one line.
@@ -982,6 +971,7 @@ impl LayoutPage {
         self.page = page;
         self.page_box = page_box;
         self.glyphs.clear();
+        self.bboxes.clear();
         self.blocks.clear();
         self.runs.clear();
         self.paint.clear();
@@ -1017,6 +1007,7 @@ impl LayoutPage {
             flag_overlapping_duplicates(
                 &mut self.glyphs,
                 &self.styles,
+                &self.bboxes,
                 self.origin_base,
                 &self.texts,
             );
@@ -1033,6 +1024,7 @@ impl LayoutPage {
     #[cfg(test)]
     pub fn set_glyphs(&mut self, glyphs: Vec<Glyph>) {
         self.glyphs.clear();
+        self.bboxes.clear();
         self.styles.clear();
         self.style_ids.clear();
         self.origin_base = Point::ZERO;
@@ -1058,17 +1050,12 @@ impl LayoutPage {
                 origin,
                 advance,
                 pen_delta,
-                bbox_delta: [
-                    glyph.bbox_tight.left.wrapping_sub(glyph.origin.x),
-                    glyph.bbox_tight.bottom.wrapping_sub(glyph.origin.y),
-                    glyph.bbox_tight.right.wrapping_sub(glyph.origin.x),
-                    glyph.bbox_tight.top.wrapping_sub(glyph.origin.y),
-                ],
                 style: style_id,
                 dir: glyph.dir,
                 flags: glyph.flags,
                 text_flags,
             });
+            self.bboxes.push(glyph.bbox_tight);
         }
     }
 }
@@ -1084,6 +1071,7 @@ impl LayoutPage {
 fn flag_overlapping_duplicates(
     glyphs: &mut [GlyphCompact],
     styles: &[GlyphStyle],
+    bboxes: &[Rect],
     origin_base: Point,
     texts: &[std::sync::Arc<str>],
 ) {
@@ -1103,6 +1091,7 @@ fn flag_overlapping_duplicates(
     let table = GlyphTable {
         glyphs,
         styles,
+        bboxes,
         texts,
         origin_base,
     };
