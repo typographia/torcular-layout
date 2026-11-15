@@ -173,6 +173,9 @@ pub mod pdfjs_bidi;
 #[cfg(feature = "pdfjs-bidi")]
 mod pdfjs_bidi_tables;
 
+mod textpage;
+pub use textpage::{TextLine, TextPage};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TextDirection {
@@ -267,6 +270,9 @@ pub struct GlyphStyle {
     pub font_size: Coord,
     pub font: FontId,
     pub text_object: u32,
+    /// Show operator identity (`Tj`, `TJ`, `'` or `"`).  pdfium's text page
+    /// groups characters by `CPDF_TextObject`, which is one show operation.
+    pub show_object: u32,
     pub mcid: u32,
     pub tfs: i32,
     pub rise: i32,
@@ -499,6 +505,8 @@ pub struct TextRun {
     /// textState.fontSize); a change splits the run.  Layout-only.
     pub tfs: Coord,
     pub text_object: u32,
+    /// Show operator identity (`Tj`/`TJ`/`'`/`"`) shared by the run.
+    pub show_object: u32,
     /// Marked-content id shared by every glyph of the run; structure
     /// boundaries split runs.  `None` outside marked content.
     pub mcid: Option<u32>,
@@ -1046,6 +1054,7 @@ impl LayoutPage {
                 font_size: glyph.font_size,
                 font: glyph.font,
                 text_object: glyph.text_object,
+                show_object: glyph.text_object,
                 mcid: glyph.mcid,
                 tfs: clamp_i32(glyph.tfs),
                 rise: clamp_i32(glyph.rise),
@@ -1400,6 +1409,7 @@ fn build_runs(
                 font_size: style.font_size,
                 tfs: i64::from(style.tfs),
                 text_object: style.text_object,
+                show_object: style.show_object,
                 mcid: style.mcid(),
                 origin,
                 advance,
@@ -2233,6 +2243,7 @@ mod tests {
             font_size: 12 * m,
             tfs: 12 * m,
             text_object: 1,
+            show_object: 1,
             mcid: None,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),
