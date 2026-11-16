@@ -6,7 +6,10 @@
 //! one line, and sorts the objects on a line by x.  This module builds that
 //! order directly from runs, without constructing [`crate::Block`]s.
 
-use crate::{axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect, TextDirection, TextRun};
+use crate::{
+    axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect,
+    TextDirection, TextRun,
+};
 
 /// One extracted text line in pdfium's order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,6 +39,8 @@ pub struct TextChunk {
     pub dir: TextDirection,
     pub font: std::sync::Arc<str>,
     pub font_size: Coord,
+    pub width: Coord,
+    pub height: Coord,
     pub has_eol: bool,
     /// Text rendering matrix `[a, b, c, d, e, f]` in user-space micro-points.
     pub transform: [Coord; 6],
@@ -80,32 +85,89 @@ impl LayoutPage {
         }
         let table = self.table();
         let runs = build_runs(&table, &self.fonts, false, false);
-        let lines = order_runs(&runs, &table);
-        let mut chunks = Vec::new();
-        for line in lines {
-            let start = chunks.len();
-            for &(index, _) in &line.runs {
-                let run = &runs[index];
-                if run.text.trim().is_empty() || run.glyph_count() == 0 {
-                    continue;
+        let mut chunks: Vec<TextChunk> = Vec::new();
+        let mut previous: Option<usize> = None;
+        for (index, run) in runs.iter().enumerate() {
+            if run.text.trim().is_empty() || run.glyph_count() == 0 {
+                continue;
+            }
+            let style = table.style(run.glyph_at(0));
+            let trm = style.trm;
+            let transform = [trm[0], trm[1], trm[2], trm[3], run.origin.x, run.origin.y];
+            let mut line_break = false;
+            let mut whitespace = None;
+            if let Some(previous_index) = previous {
+                let previous = &runs[previous_index];
+                let size = previous.font_size.abs().max(run.font_size.abs()).max(1);
+                let dy = run.origin.y - previous.origin.y;
+                let dx = run.origin.x as i64 - (previous.origin.x + previous.advance.x) as i64;
+                if dy.abs() > size / 4 {
+                    line_break = true;
+                } else if !run.vertical && dx > size * 6 / 10 {
+                    let x = previous.origin.x + previous.advance.x;
+                    whitespace = Some(TextChunk {
+                        text: " ".to_string(),
+                        bbox: Rect::new(x, previous.origin.y, x + dx, previous.origin.y),
+                        baseline: previous.origin.y,
+                        orientation: previous.orientation,
+                        dir: TextDirection::Ltr,
+                        font: previous.font.clone(),
+                        font_size: previous.font_size,
+                        width: dx,
+                        height: 0,
+                        has_eol: false,
+                        transform: [
+                            previous.font_size,
+                            0,
+                            0,
+                            previous.font_size,
+                            x,
+                            previous.origin.y,
+                        ],
+                    });
                 }
-                let style = table.style(run.glyph_at(0));
-                let trm = style.trm;
-                chunks.push(TextChunk {
-                    text: run.text.clone(),
-                    bbox: run_bbox(run, &table),
-                    baseline: axis_baseline(run.origin, run_axis(run)),
-                    orientation: run.orientation,
-                    dir: run.dir,
-                    font: run.font.clone(),
-                    font_size: run.font_size,
-                    has_eol: false,
-                    transform: [trm[0], trm[1], trm[2], trm[3], run.origin.x, run.origin.y],
-                });
             }
-            if let Some(last) = chunks.get_mut(start..).and_then(|chunks| chunks.last_mut()) {
-                last.has_eol = true;
+            if line_break {
+                let needs_empty = match chunks.last_mut() {
+                    Some(last) if !last.has_eol => {
+                        last.has_eol = true;
+                        false
+                    }
+                    _ => true,
+                };
+                if needs_empty {
+                    chunks.push(TextChunk {
+                        text: String::new(),
+                        bbox: Rect::ZERO,
+                        baseline: run.origin.y,
+                        orientation: run.orientation,
+                        dir: TextDirection::Ltr,
+                        font: run.font.clone(),
+                        font_size: run.font_size,
+                        width: 0,
+                        height: 0,
+                        has_eol: true,
+                        transform,
+                    });
+                }
+            } else if let Some(whitespace) = whitespace {
+                chunks.push(whitespace);
             }
+            let advance = run.advance;
+            chunks.push(TextChunk {
+                text: run.text.clone(),
+                bbox: run_bbox(run, &table),
+                baseline: axis_baseline(run.origin, run_axis(run)),
+                orientation: run.orientation,
+                dir: run.dir,
+                font: run.font.clone(),
+                font_size: run.font_size,
+                width: ((advance.x as f64).hypot(advance.y as f64)).round() as Coord,
+                height: run.font_size.abs(),
+                has_eol: false,
+                transform,
+            });
+            previous = Some(index);
         }
         chunks
     }
@@ -318,9 +380,7 @@ fn same_text_unit(
         }
         let intersection_width = right - left;
         let previous_width = previous_box.width().abs();
-        if previous_width > 0
-            && (intersection_width - previous_width).abs() > previous_width / 2
-        {
+        if previous_width > 0 && (intersection_width - previous_width).abs() > previous_width / 2 {
             return false;
         }
     }
@@ -577,7 +637,11 @@ fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<
     // `ProcessInsertObject` returns kNone when the current char or the last
     // character of the previous object is a space; the literal space is
     // already in the text stream.
-    if previous.text.chars().next_back().is_some_and(char::is_whitespace)
+    if previous
+        .text
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace)
         || run.text.chars().next().is_some_and(char::is_whitespace)
     {
         return false;
@@ -593,15 +657,18 @@ fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<
     }
     let previous_scale = previous_style.size_h() / previous_size;
     let run_scale = run_style.size_h() / run_size;
-    if !previous_scale.is_finite() || previous_scale <= 0.0 || !run_scale.is_finite() || run_scale <= 0.0 {
+    if !previous_scale.is_finite()
+        || previous_scale <= 0.0
+        || !run_scale.is_finite()
+        || run_scale <= 0.0
+    {
         return false;
     }
     // The text-object axis maps local x to page space.  pdfium's `pos` is the
     // new object's position in the previous object's text matrix.
     let axis = previous_style.axis();
-    let project = |x: i64, y: i64| -> f64 {
-        (x as f64 * axis.0 + y as f64 * axis.1) / previous_scale
-    };
+    let project =
+        |x: i64, y: i64| -> f64 { (x as f64 * axis.0 + y as f64 * axis.1) / previous_scale };
     let pos_x = project(
         run.origin.x - previous.origin.x,
         run.origin.y - previous.origin.y,
@@ -627,9 +694,7 @@ fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<
     }
     threshold /= 1000.0;
     // pdfium's historical endpoint tweak (cpdf_textpage.cpp:1513-1516).
-    if (threshold < 1.4881 && threshold > 1.4879)
-        || (threshold < 1.39001 && threshold > 1.38999)
-    {
+    if (threshold < 1.4881 && threshold > 1.4879) || (threshold < 1.39001 && threshold > 1.38999) {
         threshold *= 1.5;
     }
     if (last_pos + last_width - pos_x).abs() <= threshold {
@@ -676,8 +741,7 @@ fn finish_line(
         let run = &runs[index];
         if position > 0 {
             let previous = &runs[line.runs[position - 1].0];
-            if (previous.show_object != run.show_object
-                && gap_wants_space(previous, run, table))
+            if (previous.show_object != run.show_object && gap_wants_space(previous, run, table))
                 || line.paint_breaks.binary_search(&(position as u32)).is_ok()
             {
                 pending_space = !text.is_empty();
@@ -881,7 +945,7 @@ mod tests {
         assert_eq!(chunks[0].text, "AAAABBBB");
         assert!(!chunks[0].has_eol);
         assert_eq!(chunks[1].text, "CCCC");
-        assert!(chunks[1].has_eol);
+        assert!(!chunks[1].has_eol);
     }
 
     #[test]
