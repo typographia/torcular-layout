@@ -500,6 +500,29 @@ mod tests {
     }
 
     #[test]
+    fn subscript_stays_in_its_word() {
+        let glyphs = vec![
+            em_box("C", 0.0, 92.5, 5.0, 100.6),
+            em_box("O", 5.0, 92.5, 11.0, 100.6),
+            em_box("2", 11.0, 97.9, 13.5, 102.6),
+            em_box("-", 13.5, 92.5, 16.0, 100.6),
+            em_box("E", 16.0, 92.5, 21.0, 100.6),
+        ];
+        assert_eq!(plain(&glyphs), "CO2-E");
+    }
+
+    #[test]
+    fn fake_bold_duplicates_are_removed() {
+        let mut glyphs = Vec::new();
+        for (index, ch) in "Bold".chars().enumerate() {
+            let x = 10.0 + index as f32 * 7.0;
+            glyphs.push(em_box(&ch.to_string(), x, 10.0, x + 6.0, 20.0));
+            glyphs.push(em_box(&ch.to_string(), x + 0.3, 10.0, x + 6.3, 20.0));
+        }
+        assert_eq!(plain(&glyphs), "Bold");
+    }
+
+    #[test]
     fn two_columns_read_left_then_right_when_interleaved() {
         let mut glyphs = Vec::new();
         word(&mut glyphs, "Left1", 10.0, 10.0, 6.0);
