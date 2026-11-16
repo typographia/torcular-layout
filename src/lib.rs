@@ -285,6 +285,10 @@ pub struct GlyphStyle {
     /// Font-metric band around the baseline, in user-space micro-points.
     pub band_top: Coord,
     pub band_bottom: Coord,
+    /// Glyph ink box offsets from the glyph origin, in user-space
+    /// micro-points as `[left, bottom, right, top]`.  Zero when the font has
+    /// no program metric.
+    pub ink: [Coord; 4],
     /// `[size_h, size_v, axis_x, axis_y]` as f64 bit patterns.  Computed once
     /// per style so grouping does not repeat hypot/normalization per glyph.
     pub metric_bits: [u64; 4],
@@ -327,6 +331,20 @@ impl GlyphStyle {
             f64::from_bits(self.metric_bits[2]),
             f64::from_bits(self.metric_bits[3]),
         )
+    }
+
+    /// The text-space y axis in page space: the direction pdfium's
+    /// horizontal line test measures the next object's baseline jump on.
+    #[inline]
+    pub fn text_normal(&self) -> (f64, f64) {
+        let c = self.trm[2] as f64;
+        let d = self.trm[3] as f64;
+        let length = c.hypot(d);
+        if length > f64::EPSILON && length.is_finite() {
+            (c / length, d / length)
+        } else {
+            (0.0, 1.0)
+        }
     }
 
     /// The text-space x axis in page space: the direction pdfium's
@@ -1101,6 +1119,12 @@ impl LayoutPage {
                 vertical: glyph.vertical,
                 band_top: glyph.bbox_tight.top - glyph.origin.y,
                 band_bottom: glyph.bbox_tight.bottom - glyph.origin.y,
+                ink: [
+                    glyph.bbox_tight.left - glyph.origin.x,
+                    glyph.bbox_tight.bottom - glyph.origin.y,
+                    glyph.bbox_tight.right - glyph.origin.x,
+                    glyph.bbox_tight.top - glyph.origin.y,
+                ],
                 metric_bits: GlyphStyle::compute_metrics(glyph.trm, glyph.vertical),
             };
             let style_id = self.intern_style(style);

@@ -357,7 +357,7 @@ fn drop_same_text_objects(runs: &mut Vec<TextRun>, table: &crate::GlyphTable<'_>
         .map(|&(start, end)| {
             runs[start..end]
                 .iter()
-                .map(|run| run_bbox(run, table))
+                .map(|run| run_ink_rect(run, table))
                 .reduce(Rect::union)
                 .unwrap_or(Rect::ZERO)
         })
@@ -473,28 +473,40 @@ fn mask_percent_filled(mask: &[bool], start: i32, end: i32) -> f64 {
     filled as f64 / (end - start) as f64
 }
 
-/// pdfium's text-object rect for direction and line decisions: the glyph
-/// advance spans x, while y comes from the font-metric band
-/// (`GetCharBBox`), not from the ascent/descent box stored on the glyph.
-fn text_object_rect(unit: &[TextRun], table: &crate::GlyphTable<'_>) -> Rect {
-    let mut left = Coord::MAX;
-    let mut right = Coord::MIN;
-    let mut bottom = Coord::MAX;
-    let mut top = Coord::MIN;
-    for run in unit {
-        for index in 0..run.glyph_count() {
-            let glyph = run.glyph_at(index);
-            let origin = table.origin(glyph);
-            let advance = table.advance(glyph);
-            let bbox = table.bbox_tight(glyph);
-            left = left.min(bbox.left.min(origin.x.min(origin.x + advance.x)));
-            right = right.max(bbox.right.max(origin.x.max(origin.x + advance.x)));
-            let style = table.style(glyph);
-            bottom = bottom.min(origin.y + style.band_bottom);
-            top = top.max(origin.y + style.band_top);
-        }
+/// pdfium's text-object rect: the glyph's `GetCharBBox` box placed at the
+/// item origin (`CalcPositionDataInternal`), i.e. the ink box, not the
+/// ascent/descent box.  Falls back to the tight box when the font has no
+/// program metric.
+fn glyph_ink_rect(index: usize, table: &crate::GlyphTable<'_>) -> Rect {
+    let style = table.style(index);
+    if style.ink == [0, 0, 0, 0] {
+        return table.bbox_tight(index);
     }
-    Rect::new(left, bottom, right, top)
+    let origin = table.origin(index);
+    Rect::new(
+        origin.x + style.ink[0],
+        origin.y + style.ink[1],
+        origin.x + style.ink[2],
+        origin.y + style.ink[3],
+    )
+}
+
+fn run_ink_rect(run: &TextRun, table: &crate::GlyphTable<'_>) -> Rect {
+    let mut rect: Option<Rect> = None;
+    for index in 0..run.glyph_count() {
+        let glyph = glyph_ink_rect(run.glyph_at(index), table);
+        rect = Some(rect.map_or(glyph, |current: Rect| current.union(glyph)));
+    }
+    rect.unwrap_or_else(|| run_bbox(run, table))
+}
+
+fn text_object_rect(unit: &[TextRun], table: &crate::GlyphTable<'_>) -> Rect {
+    let mut rect: Option<Rect> = None;
+    for run in unit {
+        let run_rect = run_ink_rect(run, table);
+        rect = Some(rect.map_or(run_rect, |current: Rect| current.union(run_rect)));
+    }
+    rect.unwrap_or(Rect::ZERO)
 }
 
 /// pdfium's `FindTextlineFlowOrientation`: decide the page's dominant
@@ -627,6 +639,9 @@ fn order_runs(
     page_mode: WritingMode,
 ) -> Vec<PendingLine> {
     let run_boxes: Vec<Rect> = runs.iter().map(|run| run_bbox(run, table)).collect();
+    // pdfium's line decisions use `CPDF_TextObject::GetRect()`, the ink box;
+    // `run_boxes` stays the looser box used for output geometry.
+    let ink_boxes: Vec<Rect> = runs.iter().map(|run| run_ink_rect(run, table)).collect();
     let mut lines: Vec<PendingLine> = Vec::new();
     let mut current: Option<PendingLine> = None;
 
@@ -679,20 +694,22 @@ fn order_runs(
                 let line_bbox = line
                     .runs
                     .iter()
-                    .map(|&(_, bbox)| bbox)
+                    .map(|&(index, _)| ink_boxes[index])
                     .reduce(Rect::union)
-                    .unwrap_or(run_boxes[last_index]);
+                    .unwrap_or(ink_boxes[last_index]);
                 let first_width = first_glyph_width(first, table);
                 let last_width = last_glyph_width(last, table);
+                let normal = table.style(last.glyph_at(0)).text_normal();
                 let decision = line_decision(
                     first,
                     last,
                     first_width,
                     last_width,
-                    run_boxes[start],
-                    run_boxes[last_index],
+                    ink_boxes[start],
+                    ink_boxes[last_index],
                     line_bbox,
                     mode,
+                    normal,
                 );
                 if decision == LineDecision::NewLine {
                     lines.push(current.take().expect("checked above"));
@@ -757,6 +774,7 @@ fn line_decision(
     last_box: Rect,
     line_box: Rect,
     mode: WritingMode,
+    normal: (f64, f64),
 ) -> LineDecision {
     if mode == WritingMode::Vertical {
         // pdfium `EndVerticalLine`: a column ends when the new object no
@@ -798,7 +816,11 @@ fn line_decision(
             return LineDecision::NewLine;
         }
     }
-    let delta = run.origin.y - last.origin.y;
+    // pdfium compares the new object's position in the previous object's
+    // text matrix, so a rotated text matrix turns a page-x offset into the
+    // baseline jump.  Project on the text-space y axis instead of page y.
+    let delta = ((run.origin.x - last.origin.x) as f64 * normal.0
+        + (run.origin.y - last.origin.y) as f64 * normal.1) as Coord;
     let gap = delta.abs();
     let row_threshold = first_width.max(last_width) / 2;
     if gap <= row_threshold.max(1_000) {
@@ -845,7 +867,10 @@ fn glyph_width(index: usize, vertical: bool, table: &crate::GlyphTable<'_>) -> C
     }
     let advance = table.advance(index);
     if vertical {
-        advance.y.abs().max(1_000)
+        // pdfium's GetCharWidth is the horizontal width; for a vertical glyph
+        // the advance magnitude is the matching W2 scalar and does not depend
+        // on how the text matrix rotates it in page space.
+        advance.x.abs().max(advance.y.abs()).max(1_000)
     } else {
         advance.x.abs().max(1_000)
     }
@@ -855,15 +880,12 @@ fn glyph_width(index: usize, vertical: bool, table: &crate::GlyphTable<'_>) -> C
 /// walks the collected objects backwards and inserts before the first one
 /// whose x is greater).  Vertical lines advance by decreasing y.
 fn insertion_position(run: &TextRun, line: &[(usize, Rect)], runs: &[TextRun]) -> usize {
-    if run.vertical {
-        line.iter()
-            .position(|(index, _)| runs[*index].origin.y < run.origin.y)
-            .unwrap_or(line.len())
-    } else {
-        line.iter()
-            .position(|(index, _)| runs[*index].origin.x > run.origin.x)
-            .unwrap_or(line.len())
-    }
+    // pdfium's pre-pass inserts every text object into its y-row by x,
+    // regardless of writing mode; a vertical column therefore keeps paint
+    // order when the objects share an x.
+    line.iter()
+        .position(|(index, _)| runs[*index].origin.x > run.origin.x)
+        .unwrap_or(line.len())
 }
 
 /// pdfium treats a line break at a hyphen as a soft hyphen: the hyphen is
@@ -1344,14 +1366,19 @@ mod tests {
     #[test]
     fn vertical_columns_use_the_accumulated_line_rect() {
         let mut page = LayoutPage::new(1, PageBox::default());
-        let mut first = vertical_glyph('A', 10, 100, 12, 0, 40);
+        // One narrow column: two stacked objects overlap in x.
+        let mut first = vertical_glyph('A', 10, 100, 12, 0, 12);
         first.text_object = 1;
-        let mut second = vertical_glyph('B', 35, 100, 12, 25, 45);
+        let mut second = vertical_glyph('B', 10, 88, 12, 0, 12);
         second.text_object = 2;
-        page.set_glyphs(vec![first, second]);
+        // A second column to the right is disjoint from the accumulated rect.
+        let mut third = vertical_glyph('C', 40, 100, 12, 30, 42);
+        third.text_object = 3;
+        page.set_glyphs(vec![first, second, third]);
         let text = page.build_pdfium_text_page();
-        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines.len(), 2);
         assert_eq!(text.lines[0].text, "AB");
+        assert_eq!(text.lines[1].text, "C");
     }
 
     /// A vertical font shown with a horizontal text matrix, as the ch_7
