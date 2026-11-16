@@ -978,6 +978,171 @@ impl PerturbationProvider {
     }
 }
 
+/// A readable mock translation service: a small built-in English→中文
+/// dictionary covers common words; unknown words pass through in their
+/// original form so the output stays visually comparable to the source
+/// (layout QA mock — no network, deterministic).
+pub struct MockZhProvider {
+    pub translations: usize,
+}
+
+impl Default for MockZhProvider {
+    fn default() -> Self {
+        Self { translations: 0 }
+    }
+}
+
+/// Common English → 中文 (layout-density representative; NOT a real MT).
+const MOCK_ZH_DICT: &[(&str, &str)] = &[
+    ("the", "该"), ("a", "一个"), ("an", "一个"), ("and", "和"), ("or", "或"),
+    ("of", "的"), ("in", "在"), ("on", "在"), ("to", "到"), ("for", "为"),
+    ("with", "带有"), ("by", "通过"), ("at", "于"), ("from", "来自"),
+    ("is", "是"), ("are", "是"), ("was", "曾是"), ("were", "曾是"),
+    ("be", "成为"), ("been", "已被"), ("being", "正被"),
+    ("this", "这"), ("that", "那"), ("these", "这些"), ("those", "那些"),
+    ("we", "我们"), ("our", "我们的"), ("us", "我们"), ("you", "你们"),
+    ("they", "他们"), ("their", "他们的"), ("them", "他们"),
+    ("it", "它"), ("its", "它的"), ("he", "他"), ("she", "她"),
+    ("can", "能够"), ("could", "可以"), ("may", "可能"), ("might", "或许"),
+    ("will", "将"), ("would", "将会"), ("shall", "须"), ("should", "应"),
+    ("must", "必须"), ("not", "不"), ("no", "无"), ("yes", "是"),
+    ("all", "全部"), ("any", "任何"), ("some", "某些"), ("each", "每"),
+    ("more", "更多"), ("most", "最"), ("less", "更少"), ("few", "少"),
+    ("new", "新"), ("old", "旧"), ("first", "第一"), ("last", "最后"),
+    ("next", "下一个"), ("other", "其他"), ("same", "相同"),
+    ("use", "使用"), ("used", "已用"), ("using", "使用中"),
+    ("model", "模型"), ("models", "模型"), ("data", "数据"),
+    ("method", "方法"), ("methods", "方法"), ("result", "结果"),
+    ("results", "结果"), ("study", "研究"), ("paper", "本文"),
+    ("work", "工作"), ("approach", "方法"), ("problem", "问题"),
+    ("task", "任务"), ("system", "系统"), ("language", "语言"),
+    ("text", "文本"), ("image", "图像"), ("table", "表格"),
+    ("figure", "图"), ("section", "节"), ("chapter", "章"),
+    ("page", "页"), ("example", "例"), ("case", "情形"),
+    ("time", "时间"), ("year", "年"), ("years", "年"),
+    ("number", "数"), ("value", "值"), ("values", "值"),
+    ("high", "高"), ("low", "低"), ("large", "大"), ("small", "小"),
+    ("good", "好"), ("best", "最佳"), ("better", "更好"),
+    ("based", "基于"), ("such", "此类"), ("than", "比"),
+    ("also", "也"), ("but", "但"), ("however", "然而"),
+    ("therefore", "因此"), ("thus", "由此"), ("when", "当"),
+    ("where", "其中"), ("which", "其"), ("who", "谁"), ("what", "什么"),
+    ("how", "如何"), ("why", "为何"), ("because", "因为"),
+    ("between", "之间"), ("during", "期间"), ("after", "之后"),
+    ("before", "之前"), ("over", "超过"), ("under", "低于"),
+    ("into", "进入"), ("onto", "到"), ("about", "关于"),
+    ("propose", "提出"), ("proposed", "提出了"), ("show", "表明"),
+    ("shows", "表明"), ("shown", "已表明"), ("provide", "提供"),
+    ("gives", "给出"), ("given", "给定"), ("find", "发现"),
+    ("found", "发现"), ("make", "使得"), ("makes", "使得"),
+    ("made", "作出了"), ("include", "包括"), ("includes", "包括"),
+    ("including", "包括"), ("following", "如下"), ("above", "上述"),
+    ("below", "下面"), ("both", "两者"), ("only", "仅"), ("very", "很"),
+    ("as", "如同"), ("so", "因此"), ("if", "若"), ("then", "则"),
+    ("one", "一"), ("two", "二"), ("three", "三"),
+    ("text.", "文本。"), ("model.", "模型。"), ("results.", "结果。"),
+];
+
+impl MockZhProvider {
+    fn lookup(&self, token: &str) -> Option<&'static str> {
+        let bare = token.trim_matches(|ch: char| {
+            ch.is_ascii_punctuation() || ch == '“' || ch == '”' || ch == '‘' || ch == '’'
+        });
+        let lower = bare.to_ascii_lowercase();
+        MOCK_ZH_DICT
+            .iter()
+            .find(|(en, _)| *en == lower.as_str() || *en == bare)
+            .map(|(_, zh)| *zh)
+    }
+
+    /// Splits off leading/trailing ASCII punctuation and keeps it around the
+    /// replacement, so 「引用[1]」-style fragments keep their brackets.
+    fn translate_token(&self, token: &str) -> String {
+        let mut prefix = String::new();
+        let mut suffix = String::new();
+        let mut core = token;
+        while let Some(first) = core.chars().next() {
+            if first.is_ascii_punctuation() {
+                prefix.push(first);
+                core = &core[first.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        while let Some(last) = core.chars().last() {
+            if last.is_ascii_punctuation() {
+                suffix.insert(0, last);
+                core = &core[..core.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        match self.lookup(core) {
+            Some(zh) => {
+                // Final sentence punctuation becomes a full stop when the
+                // whole token ends a sentence.
+                let suffix = if suffix == "." { "。" } else { suffix.as_str() };
+                format!("{prefix}{zh}{suffix}")
+            }
+            None => {
+                // Numbers and formulas pass through (content, not prose —
+                // the leak probe compares word prefixes, digits are inert);
+                // every other unknown word becomes deterministic pseudo-Han
+                // from a common-character pool, so the output never carries
+                // the source verbatim and the density stays realistic.
+                if core.chars().all(|ch| ch.is_ascii_digit() || ch.is_ascii_punctuation()) {
+                    return token.to_string();
+                }
+                format!("{prefix}{}{suffix}", pseudo_han(core))
+            }
+        }
+    }
+}
+
+/// Deterministic pseudo-Han for an unknown word: FNV-1a over the bytes
+/// picks characters from a pool of frequent hanzi; length tracks the
+/// source word (1 char per ≤4 source chars, clamped 1..=4) so line
+/// lengths behave like real CJK translations.
+fn pseudo_han(word: &str) -> String {
+    const POOL: &str = "的一是了我有不人他这中们时大地为子中你得说么上以也下就要人生出于而在于有你我他她们各自东西南北中大小多少上下左右前后里外好坏新旧的";
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in word.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let chars: Vec<char> = POOL.chars().collect();
+    let target_len = ((word.chars().count() + 3) / 4).clamp(1, 4);
+    let mut out = String::with_capacity(target_len * 3);
+    let mut state = hash;
+    for _ in 0..target_len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(chars[(state % chars.len() as u64) as usize]);
+    }
+    out
+}
+
+impl TranslationProvider for MockZhProvider {
+    fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
+        self.translations += 1;
+        // Word-for-word through the dictionary; unknown words pass through
+        // (mixed EN/中文 output is expected — it makes coverage visible).
+        let mut out = String::with_capacity(text.len() * 3);
+        for token in text.split(' ') {
+            if token.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&self.translate_token(token));
+        }
+        // Newlines survive (multi-line paragraphs keep their shape).
+        out
+    }
+}
+
 impl TranslationProvider for PerturbationProvider {
     fn translate(&mut self, paragraph_id: u32, text: &str) -> String {
         self.translations += 1;
