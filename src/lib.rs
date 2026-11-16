@@ -175,7 +175,7 @@ mod pdfjs_bidi_tables;
 
 mod flow;
 mod textpage;
-pub use textpage::{TextLine, TextPage};
+pub use textpage::{TextChunk, TextLine, TextPage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

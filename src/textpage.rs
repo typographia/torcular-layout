@@ -6,7 +6,7 @@
 //! one line, and sorts the objects on a line by x.  This module builds that
 //! order directly from runs, without constructing [`crate::Block`]s.
 
-use crate::{axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect, TextRun};
+use crate::{axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect, TextDirection, TextRun};
 
 /// One extracted text line in pdfium's order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,6 +23,22 @@ pub struct TextLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextPage {
     pub lines: Vec<TextLine>,
+}
+
+/// A pdf.js-style `textContentItem`: a run with one font/transform, plus the
+/// `hasEOL` flag the reference sets on the last item of a line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextChunk {
+    pub text: String,
+    pub bbox: Rect,
+    pub baseline: Coord,
+    pub orientation: i32,
+    pub dir: TextDirection,
+    pub font: std::sync::Arc<str>,
+    pub font_size: Coord,
+    pub has_eol: bool,
+    /// Text rendering matrix `[a, b, c, d, e, f]` in user-space micro-points.
+    pub transform: [Coord; 6],
 }
 
 /// One line while runs are being collected.  Keeping `(run, bbox)` avoids
@@ -53,6 +69,45 @@ impl LayoutPage {
             .collect();
         join_hyphenated_lines(&mut lines);
         TextPage { lines }
+    }
+
+    /// pdf.js-style text chunks (`getTextContent().items`): runs merged across
+    /// show operators while the font/transform stays the same, split by line,
+    /// with `has_eol` on the last chunk of each line.
+    pub fn build_pdfjs_chunks(&self) -> Vec<TextChunk> {
+        if self.glyphs.is_empty() {
+            return Vec::new();
+        }
+        let table = self.table();
+        let runs = build_runs(&table, &self.fonts, false, false);
+        let lines = order_runs(&runs, &table);
+        let mut chunks = Vec::new();
+        for line in lines {
+            let start = chunks.len();
+            for &(index, _) in &line.runs {
+                let run = &runs[index];
+                if run.text.trim().is_empty() || run.glyph_count() == 0 {
+                    continue;
+                }
+                let style = table.style(run.glyph_at(0));
+                let trm = style.trm;
+                chunks.push(TextChunk {
+                    text: run.text.clone(),
+                    bbox: run_bbox(run, &table),
+                    baseline: axis_baseline(run.origin, run_axis(run)),
+                    orientation: run.orientation,
+                    dir: run.dir,
+                    font: run.font.clone(),
+                    font_size: run.font_size,
+                    has_eol: false,
+                    transform: [trm[0], trm[1], trm[2], trm[3], run.origin.x, run.origin.y],
+                });
+            }
+            if let Some(last) = chunks.get_mut(start..).and_then(|chunks| chunks.last_mut()) {
+                last.has_eol = true;
+            }
+        }
+        chunks
     }
 
     /// Runs for one page in paint order, without page-level line grouping.
@@ -794,6 +849,27 @@ mod tests {
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
         assert_eq!(text.lines[0].text, "A B");
+    }
+
+    #[test]
+    fn pdfjs_chunks_merge_show_objects_and_split_on_style() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = row_of(['A'; 4], 10 * m, 100 * m, 12, 1);
+        glyphs.extend(row_of(['B'; 4], 30 * m, 100 * m, 12, 2));
+        glyphs.extend(row_of(['C'; 4], 50 * m, 100 * m, 12, 3));
+        // A size change splits the chunk even on one line.
+        for glyph in &mut glyphs[8..] {
+            glyph.font_size = 10 * m;
+            glyph.tfs = 10 * m;
+        }
+        page.set_glyphs(glyphs);
+        let chunks = page.build_pdfjs_chunks();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].text, "AAAABBBB");
+        assert!(!chunks[0].has_eol);
+        assert_eq!(chunks[1].text, "CCCC");
+        assert!(chunks[1].has_eol);
     }
 
     #[test]
