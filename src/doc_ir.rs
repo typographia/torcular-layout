@@ -1143,6 +1143,45 @@ impl TranslationProvider for MockZhProvider {
     }
 }
 
+/// The layout-QA mock: every character shifts +1 within its own encoding
+/// family — ASCII inside ASCII (0x7F saturates), non-ASCII inside Unicode
+/// (char::MAX saturates).  The output has exactly the source's character
+/// count, spacing and punctuation classes, so any layout difference
+/// between source and translated pages is the pipeline's doing, never the
+/// mock's (word lengths identical → wrap points comparable one-to-one).
+pub struct ShiftMockProvider {
+    pub translations: usize,
+}
+
+impl Default for ShiftMockProvider {
+    fn default() -> Self {
+        Self { translations: 0 }
+    }
+}
+
+impl ShiftMockProvider {
+    fn shift_char(ch: char) -> char {
+        if ch.is_ascii() {
+            if (ch as u32) < 0x7F {
+                char::from_u32(ch as u32 + 1).unwrap_or(ch)
+            } else {
+                ch // 0x7F saturates
+            }
+        } else if (ch as u32) < char::MAX as u32 {
+            char::from_u32(ch as u32 + 1).unwrap_or(ch)
+        } else {
+            ch // char::MAX saturates
+        }
+    }
+}
+
+impl TranslationProvider for ShiftMockProvider {
+    fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
+        self.translations += 1;
+        text.chars().map(Self::shift_char).collect()
+    }
+}
+
 impl TranslationProvider for PerturbationProvider {
     fn translate(&mut self, paragraph_id: u32, text: &str) -> String {
         self.translations += 1;
@@ -1634,5 +1673,28 @@ mod formula_tests {
         assert!(!seg.translatable_text().contains('∑'));
         assert!(seg.display_text().contains('∑'));
         let _ = &mut seg;
+    }
+}
+
+#[cfg(test)]
+mod shift_mock_tests {
+    use super::*;
+
+    #[test]
+    fn shift_moves_one_within_each_family_and_saturates() {
+        let mut provider = ShiftMockProvider::default();
+        // ASCII: b->c, 空格->!, 数字与标点同样 +1
+        assert_eq!(provider.translate(0, "abc 123"), "bcd!234");
+        // ASCII 上界 0x7F 饱和：0x7E '~' -> 0x7F, 0x7F 不再进位
+        assert_eq!(provider.translate(0, "\u{7e}\u{7f}"), "\u{7f}\u{7f}");
+        // 非 ASCII 在 Unicode 内 +1：'中'(U+4E2D) -> U+4E2E
+        assert_eq!(provider.translate(0, "\u{4e2d}\u{4e2e}"), "\u{4e2e}\u{4e2f}");
+        // char::MAX 饱和
+        assert_eq!(provider.translate(0, "\u{10ffff}"), "\u{10ffff}");
+        // 长度与结构恒等
+        let text = "Hello, 世界! 42";
+        let out = provider.translate(0, text);
+        assert_eq!(text.chars().count(), out.chars().count());
+        assert_eq!(provider.translations, 5);
     }
 }
