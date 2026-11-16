@@ -7,6 +7,8 @@
 //! needed for the common horizontal flow and is left out; segment, block and
 //! column construction follows the reference.
 
+use std::collections::HashMap;
+
 /// One glyph in view space: `[left, top, right, bottom]` in points, y down.
 #[derive(Clone, Debug)]
 pub(crate) struct FlowGlyph {
@@ -124,6 +126,76 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
+const REDRAW_CANDIDATES: usize = 32;
+const REDRAW_POSITION_TOLERANCE: f32 = 0.2;
+const REDRAW_PREFIX_GLYPHS: usize = 3;
+const NONE: usize = usize::MAX;
+
+fn fingerprint(glyphs: &[&FlowGlyph], seg: &Seg) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &index in &seg.glyphs {
+        let text = &glyphs[index].text;
+        for byte in (text.len() as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(text.bytes())
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn segment_redraws(previous: &Seg, current: &Seg, glyphs: &[&FlowGlyph]) -> bool {
+    previous.glyphs.len() == current.glyphs.len()
+        && previous.glyphs.iter().zip(&current.glyphs).all(|(&a, &b)| {
+            let (a, b) = (glyphs[a], glyphs[b]);
+            let tolerance = REDRAW_POSITION_TOLERANCE * (b.rect[3] - b.rect[1]).max(0.1);
+            a.text == b.text
+                && (a.rect[0] - b.rect[0]).abs() < tolerance
+                && (a.rect[1] - b.rect[1]).abs() < tolerance
+        })
+}
+
+fn within_position_tolerance(a: f32, b: f32, tolerance: f32) -> bool {
+    (a - b).abs().partial_cmp(&tolerance) == Some(std::cmp::Ordering::Less)
+}
+
+fn restarts_run(glyphs: &[&FlowGlyph], start: usize, next: usize, progress: f32) -> bool {
+    let (Some(first), Some(candidate)) = (glyphs.get(start), glyphs.get(next)) else {
+        return false;
+    };
+    let tolerance = REDRAW_POSITION_TOLERANCE * (candidate.rect[3] - candidate.rect[1]).max(0.1);
+    if first.text != candidate.text
+        || !within_position_tolerance(first.rect[0], candidate.rect[0], tolerance)
+        || !within_position_tolerance(first.rect[1], candidate.rect[1], tolerance)
+    {
+        return false;
+    }
+    let height = (first.rect[3] - first.rect[1]).max(0.1);
+    if !progress.is_finite() || progress <= height {
+        return false;
+    }
+    for offset in 1..REDRAW_PREFIX_GLYPHS {
+        let (Some(a), Some(b)) = (
+            start
+                .checked_add(offset)
+                .and_then(|index| glyphs.get(index)),
+            next.checked_add(offset).and_then(|index| glyphs.get(index)),
+        ) else {
+            return false;
+        };
+        let tolerance = REDRAW_POSITION_TOLERANCE * (b.rect[3] - b.rect[1]).max(0.1);
+        if a.text != b.text
+            || !within_position_tolerance(a.rect[0], b.rect[0], tolerance)
+            || !within_position_tolerance(a.rect[1], b.rect[1], tolerance)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Lay out `glyphs` in pdfcraft's reading order.  Returned glyph indices are
 /// positions in the input slice; each line is one segment.
 pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
@@ -161,6 +233,8 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
 
     // 1. Segments in content order.
     let mut segs: Vec<Seg> = Vec::new();
+    let mut run_start_x = 0.0f32;
+    let mut furthest_progress = 0.0f32;
     for i in 0..kept.len() {
         let rect = glyph_at(i).rect;
         let hi = height(i);
@@ -185,15 +259,73 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
                     || is_script_on(&rect, hi, &seg.bbox, seg.h));
             (same_line || on_seg) && rect[0] > glyph_at(p).rect[0] - sh * 2.0
         });
-        if cont {
+        let reset = cont
+            && segs.last().is_some_and(|seg| {
+                seg.glyphs
+                    .first()
+                    .is_some_and(|&start| restarts_run(&filtered, start, i, furthest_progress))
+            });
+        if cont && !reset {
             if let Some(seg) = segs.last_mut() {
                 seg.glyphs.push(i);
                 seg.extend_box(&rect, hi);
+                furthest_progress = furthest_progress
+                    .max((rect[0] - run_start_x).abs())
+                    .max((rect[2] - run_start_x).abs());
             }
         } else {
             segs.push(Seg::new(i, rect, hi));
+            run_start_x = rect[0];
+            furthest_progress = 0.0;
         }
     }
+
+    // Drop a whole segment that redraws an earlier one at almost the same
+    // place (doubled or shadowed text).  The glyph pass above only looks at
+    // four neighbours; a repeated word is five or more glyphs long.
+    let mut kept_segs: Vec<Seg> = Vec::with_capacity(segs.len());
+    let mut latest: HashMap<(u64, i32, i32), usize> = HashMap::new();
+    let mut older: Vec<usize> = Vec::new();
+    for seg in segs {
+        let mut twin = false;
+        if seg.glyphs.len() >= 2 {
+            let first = glyph_at(seg.glyphs[0]);
+            let tolerance = 0.2 * seg.h.max(0.1);
+            let cx = (first.rect[0] / tolerance).floor() as i32;
+            let cy = (first.rect[1] / tolerance).floor() as i32;
+            let print = fingerprint(&filtered, &seg);
+            let mut checks = REDRAW_CANDIDATES;
+            'cells: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let mut link = latest
+                        .get(&(print, cx.saturating_add(dx), cy.saturating_add(dy)))
+                        .copied();
+                    while let Some(previous) = link {
+                        if checks == 0 {
+                            break 'cells;
+                        }
+                        checks -= 1;
+                        if segment_redraws(&kept_segs[previous], &seg, &filtered) {
+                            twin = true;
+                            break 'cells;
+                        }
+                        link = (older[previous] != NONE).then_some(older[previous]);
+                    }
+                }
+            }
+            if twin {
+                continue;
+            }
+            let index = kept_segs.len();
+            older.push(NONE);
+            older[index] = latest.insert((print, cx, cy), index).unwrap_or(NONE);
+            kept_segs.push(seg);
+        } else {
+            older.push(NONE);
+            kept_segs.push(seg);
+        }
+    }
+    let mut segs = kept_segs;
 
     // 2. Merge same-baseline segments that nearly touch, then attach remaining
     // superscript/subscript segments to the closest host line.
@@ -876,6 +1008,14 @@ mod tests {
         assert_eq!(line(&["باتك", "12.5", "ددع"]), "عدد 12.5 كتاب");
         assert_eq!(line(&["םלוע", "םולש"]), "שלום עולם");
         assert_eq!(line(&["Total", "םולש", "price"]), "Total שלום price");
+    }
+
+    #[test]
+    fn a_repeated_run_is_one_word() {
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "world", 10.0, 10.0, 6.0);
+        word(&mut glyphs, "world", 10.0, 10.0, 6.0);
+        assert_eq!(plain(&glyphs), "world");
     }
 
     #[test]
