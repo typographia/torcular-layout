@@ -13,7 +13,11 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub(crate) struct FlowGlyph {
     pub text: String,
+    /// AABB of `quad` in view space, for broad-phase tests.
     pub rect: [f32; 4],
+    /// The drawn glyph quad in view space (bottom-left, bottom-right,
+    /// top-right, top-left).
+    pub quad: [[f32; 2]; 4],
     /// Show-operator identity; glyphs of one run are placed as a unit when
     /// they collide with another run.
     pub run: u32,
@@ -300,40 +304,34 @@ pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Ve
                 .iter()
                 .map(|&index| {
                     let glyph = &glyphs[index];
+                    let quad = glyph
+                        .quad
+                        .map(|point| upright_point(point, quarter, width, height));
                     FlowGlyph {
                         text: glyph.text.clone(),
-                        rect: to_upright(glyph.rect, quarter, width, height),
+                        rect: rect_of_quad(quad),
+                        quad,
                         run: glyph.run,
                         quarter: 0,
                         direction: glyph.direction,
                     }
                 })
                 .collect(),
-            FrameKey::Straight([ux, uy]) => {
-                let project = |x: f32, y: f32| (x * ux + y * uy, -x * uy + y * ux);
-                ids.iter()
-                    .map(|&index| {
-                        let glyph = &glyphs[index];
-                        let [x0, y0, x1, y1] = glyph.rect;
-                        let (s0, t0) = project(x0, y0);
-                        let (s1, t1) = project(x1, y0);
-                        let (s2, t2) = project(x1, y1);
-                        let (s3, t3) = project(x0, y1);
-                        FlowGlyph {
-                            text: glyph.text.clone(),
-                            rect: [
-                                s0.min(s1).min(s2).min(s3),
-                                t0.min(t1).min(t2).min(t3),
-                                s0.max(s1).max(s2).max(s3),
-                                t0.max(t1).max(t2).max(t3),
-                            ],
-                            run: glyph.run,
-                            quarter: 0,
-                            direction: [ux, uy],
-                        }
-                    })
-                    .collect()
-            }
+            FrameKey::Straight([ux, uy]) => ids
+                .iter()
+                .map(|&index| {
+                    let glyph = &glyphs[index];
+                    let quad = glyph.quad.map(|[x, y]| [x * ux + y * uy, -x * uy + y * ux]);
+                    FlowGlyph {
+                        text: glyph.text.clone(),
+                        rect: rect_of_quad(quad),
+                        quad,
+                        run: glyph.run,
+                        quarter: 0,
+                        direction: [ux, uy],
+                    }
+                })
+                .collect(),
         };
         let mut lines = arrange(&framed);
         for line in &mut lines {
@@ -355,17 +353,24 @@ pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Ve
             .map(|&index| {
                 let glyph = &glyphs[index];
                 let u = glyph.direction;
-                let b = along_rect(glyph.rect, u);
+                let b = along_quad(glyph.quad, u);
                 if let Some((previous_u, previous_b)) = previous {
-                    let at = along_rect(glyph.rect, previous_u);
+                    let at = along_quad(glyph.quad, previous_u);
                     pen[0] += at[0] - previous_b[0];
                     pen[1] += (at[1] + at[3] - previous_b[1] - previous_b[3]) / 2.0;
                 }
                 previous = Some((u, b));
                 let half = (b[3] - b[1]) / 2.0;
+                let rect = [pen[0], pen[1] - half, pen[0] + b[2] - b[0], pen[1] + half];
                 FlowGlyph {
                     text: glyph.text.clone(),
-                    rect: [pen[0], pen[1] - half, pen[0] + b[2] - b[0], pen[1] + half],
+                    rect,
+                    quad: [
+                        [rect[0], rect[1]],
+                        [rect[2], rect[1]],
+                        [rect[2], rect[3]],
+                        [rect[0], rect[3]],
+                    ],
                     run: glyph.run,
                     quarter: 0,
                     direction: u,
@@ -402,6 +407,35 @@ fn continues_glyph(previous: &FlowGlyph, glyph: &FlowGlyph) -> bool {
     let across = -dx * uy + dy * ux;
     let dot = ux * glyph.direction[0] + uy * glyph.direction[1];
     dot > 0.0 && along > -height * 2.0 && along < height * 3.0 && across.abs() < height * 0.5
+}
+
+fn upright_point([x, y]: [f32; 2], quarter: u8, width: f32, height: f32) -> [f32; 2] {
+    match quarter {
+        1 => [y, width - x],
+        2 => [width - x, height - y],
+        3 => [height - y, x],
+        _ => [x, y],
+    }
+}
+
+fn rect_of_quad(quad: [[f32; 2]; 4]) -> [f32; 4] {
+    [
+        quad.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min),
+        quad.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min),
+        quad.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max),
+        quad.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max),
+    ]
+}
+
+fn along_quad(quad: [[f32; 2]; 4], u: [f32; 2]) -> [f32; 4] {
+    let p = quad.map(|[x, y]| [x * u[0] + y * u[1], y * u[0] - x * u[1]]);
+    let (a0, a1) = ((p[0][0] + p[3][0]) / 2.0, (p[1][0] + p[2][0]) / 2.0);
+    let (c0, c1) = p
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), q| {
+            (lo.min(q[1]), hi.max(q[1]))
+        });
+    [a0.min(a1), c0, a0.max(a1), c1]
 }
 
 fn along_rect(rect: [f32; 4], u: [f32; 2]) -> [f32; 4] {
@@ -1148,6 +1182,7 @@ mod tests {
         FlowGlyph {
             text: text.into(),
             rect: [x0, y0, x1, y1],
+            quad: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
             run: 0,
             quarter: 0,
             direction: [1.0, 0.0],
@@ -1506,6 +1541,7 @@ mod tests {
                         .map(|p| p[1])
                         .fold(f32::NEG_INFINITY, f32::max),
                 ],
+                quad: corners,
                 run: 0,
                 quarter: 0,
                 direction: u,
@@ -1553,6 +1589,7 @@ mod tests {
                         .map(|p| p[1])
                         .fold(f32::NEG_INFINITY, f32::max),
                 ],
+                quad: corners,
                 run: 0,
                 quarter: 0,
                 direction: u,
@@ -1571,6 +1608,12 @@ mod tests {
             word(&mut glyphs, "DDDD", 200.0, 24.0, 6.0);
             for glyph in &mut glyphs {
                 glyph.rect = from_upright(glyph.rect, quarter, 300.0, 200.0);
+                glyph.quad = [
+                    [glyph.rect[0], glyph.rect[1]],
+                    [glyph.rect[2], glyph.rect[1]],
+                    [glyph.rect[2], glyph.rect[3]],
+                    [glyph.rect[0], glyph.rect[3]],
+                ];
                 glyph.quarter = quarter;
             }
             assert_eq!(

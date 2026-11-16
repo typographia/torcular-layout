@@ -202,12 +202,40 @@ impl LayoutPage {
                 -90 | 270 => 1,
                 _ => 0,
             };
+            let style = table.style(index);
+            let view_rect = crate::flow::view_rect(table.bbox_tight(index));
+            let u = [axis.0 as f32, -axis.1 as f32];
+            let v = [-axis.1 as f32, -axis.0 as f32];
+            let origin = table.origin(index);
+            let advance = table.advance(index);
+            let width = ((advance.x as f64).hypot(advance.y as f64) / 1_000_000.0) as f32;
+            let bottom = style.band_bottom as f32 / 1_000_000.0;
+            let top = style.band_top as f32 / 1_000_000.0;
+            let quad = if width > 0.0 && top > bottom {
+                let origin = [
+                    origin.x as f32 / 1_000_000.0,
+                    -(origin.y as f32) / 1_000_000.0,
+                ];
+                let p0 = [origin[0] + v[0] * bottom, origin[1] + v[1] * bottom];
+                let p1 = [p0[0] + u[0] * width, p0[1] + u[1] * width];
+                let p3 = [p0[0] + v[0] * (top - bottom), p0[1] + v[1] * (top - bottom)];
+                let p2 = [p1[0] + v[0] * (top - bottom), p1[1] + v[1] * (top - bottom)];
+                [p0, p1, p2, p3]
+            } else {
+                [
+                    [view_rect[0], view_rect[1]],
+                    [view_rect[2], view_rect[1]],
+                    [view_rect[2], view_rect[3]],
+                    [view_rect[0], view_rect[3]],
+                ]
+            };
             glyphs.push(crate::flow::FlowGlyph {
                 text: self.text(table.text(index)),
-                rect: crate::flow::view_rect(table.bbox_tight(index)),
-                run: table.style(index).show_object,
+                rect: view_rect,
+                quad,
+                run: style.show_object,
                 quarter,
-                direction: [axis.0 as f32, -axis.1 as f32],
+                direction: u,
             });
         }
         let width = self.page_box.crop.width() as f32 / 1_000_000.0;
