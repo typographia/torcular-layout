@@ -30,9 +30,10 @@ pub struct TextPage {
 struct PendingLine {
     runs: Vec<(usize, Rect)>,
     orientation: i32,
-    /// A backward jump that only the loose same-row box accepts switches the
-    /// line to pdfium's paint-order path.
+    /// A suppressed row break keeps this line in paint order.
     paint_order: bool,
+    /// Run positions where a paint-order append starts a new show unit.
+    paint_breaks: Vec<u32>,
 }
 
 impl LayoutPage {
@@ -96,12 +97,7 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
             end += 1;
         }
         let unit = &runs[start..end];
-        let mut unit_box = run_boxes[start];
-        for bbox in &run_boxes[start + 1..end] {
-            unit_box = unit_box.union(*bbox);
-        }
         let first = &unit[0];
-        let first_box = line_decision_box(first, unit_box);
 
         match &mut current {
             None => {
@@ -111,13 +107,16 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                         .collect(),
                     orientation: first.orientation,
                     paint_order: false,
+                    paint_breaks: Vec::new(),
                 });
             }
             Some(line) => {
                 let last_index = line.runs.last().expect("line is never empty").0;
                 let last = &runs[last_index];
-                let last_box = line.runs.last().expect("line is never empty").1;
-                if !same_line(first, first_box, last, line_decision_box(last, last_box)) {
+                let first_width = first_glyph_width(first, table);
+                let last_width = last_glyph_width(last, table);
+                let decision = line_decision(first, last, first_width, last_width);
+                if decision == LineDecision::NewLine {
                     lines.push(current.take().expect("checked above"));
                     current = Some(PendingLine {
                         runs: (start..end)
@@ -125,22 +124,20 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                             .collect(),
                         orientation: first.orientation,
                         paint_order: false,
+                        paint_breaks: Vec::new(),
                     });
+                } else if line.paint_order || decision == LineDecision::PaintOrder {
+                    line.paint_order = true;
+                    if first.origin.x < last.origin.x {
+                        line.paint_breaks.push(line.runs.len() as u32);
+                    }
+                    line.runs
+                        .extend((start..end).map(|index| (index, run_boxes[index])));
                 } else {
-                    let gap = (first.origin.y - last.origin.y).abs();
-                    let normal =
-                        (first.font_size.abs().max(last.font_size.abs()) as f64 * 0.3) as Coord;
-                    let special = first.origin.x < last.origin.x && gap > normal;
-                    if line.paint_order || special {
-                        line.paint_order = true;
+                    for (offset, run) in unit.iter().enumerate() {
+                        let position = insertion_position(run, &line.runs, runs);
                         line.runs
-                            .extend((start..end).map(|index| (index, run_boxes[index])));
-                    } else {
-                        for (offset, run) in unit.iter().enumerate() {
-                            let position = insertion_position(run, &line.runs, runs);
-                            line.runs
-                                .insert(position, (start + offset, run_boxes[start + offset]));
-                        }
+                            .insert(position, (start + offset, run_boxes[start + offset]));
                     }
                 }
             }
@@ -153,60 +150,86 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
     lines
 }
 
-/// Box used for line decisions.  pdfium compares `CPDF_TextObject::GetRect`,
-/// a loose font-metric box, not the tight ink box.  Formula sub/superscripts
-/// and mixed-font runs overlap in that box even when their ink does not.
-fn line_decision_box(run: &TextRun, tight: Rect) -> Rect {
-    let size = run.font_size.abs() as Coord;
-    let half = (size as f64 * 0.6) as Coord;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineDecision {
+    /// Same visual row: sort by x.
+    SameRow,
+    /// A row was flushed, but the new object stays inside the previous
+    /// object's font band.  pdfium suppresses the line break and appends in
+    /// paint order, so the row is not x-sorted.
+    PaintOrder,
+    NewLine,
+}
+
+/// pdfium's two-level line model:
+///
+/// 1. `ProcessTextObject` flushes a row when the baseline jump exceeds
+///    `max(last_char_width, first_char_width) / 2` (its `threshold * 2`).
+/// 2. `ProcessInsertObject` can still suppress the line break when the new
+///    object's position lies inside the previous object's font-metric band.
+///
+/// The first case sorts objects by x; the second keeps paint order; a jump
+/// beyond the band starts a new line.
+fn line_decision(
+    run: &TextRun,
+    last: &TextRun,
+    first_width: Coord,
+    last_width: Coord,
+) -> LineDecision {
+    if run.orientation != last.orientation {
+        return LineDecision::NewLine;
+    }
     if run.vertical {
-        Rect::new(
-            tight.left.min(run.origin.x) - half,
-            tight.bottom,
-            tight.right.max(run.origin.x) + half,
-            tight.top,
-        )
-    } else if (run.orientation % 180) == 0 {
-        let baseline = run.origin.y;
-        Rect::new(tight.left, baseline - half, tight.right, baseline + half)
+        // Vertical writing: the row advances along y, and pdfium uses
+        // horizontal overlap to decide the next column.
+        let run_left = run.origin.x;
+        let last_left = last.origin.x;
+        let run_right = run_left + run.font_size.abs();
+        let last_right = last_left + last.font_size.abs();
+        return if run_right.min(last_right) > run_left.max(last_left) {
+            LineDecision::SameRow
+        } else {
+            LineDecision::NewLine
+        };
+    }
+    let gap = (run.origin.y - last.origin.y).abs();
+    let size = run.font_size.abs().max(last.font_size.abs());
+    let row_threshold = first_width.max(last_width) / 2;
+    let band = (size as f64 * 0.72) as Coord;
+    if gap <= row_threshold.max(1_000) {
+        LineDecision::SameRow
+    } else if gap <= band {
+        LineDecision::PaintOrder
     } else {
-        Rect::new(
-            tight.left - half,
-            tight.bottom - half,
-            tight.right + half,
-            tight.top + half,
-        )
+        LineDecision::NewLine
     }
 }
 
-/// pdfium `EndHorizontalLine`/`EndVerticalLine` plus the baseline threshold
-/// from `ProcessInsertObject`: text objects whose boxes overlap vertically
-/// share a line unless the baseline jump exceeds about half a character.
-fn same_line(run: &TextRun, bbox: Rect, last: &TextRun, last_bbox: Rect) -> bool {
-    if run.orientation != last.orientation {
-        return false;
+
+/// Advance of the first/last glyph, matching pdfium's `GetItemInfo(0)` and
+/// `GetItemInfo(nItems - 1)` when it computes the row threshold.
+fn first_glyph_width(run: &TextRun, table: &crate::GlyphTable<'_>) -> Coord {
+    glyph_width(run.glyph_at(0), run.vertical, table)
+}
+
+fn last_glyph_width(run: &TextRun, table: &crate::GlyphTable<'_>) -> Coord {
+    glyph_width(
+        run.glyph_at(run.glyph_count().saturating_sub(1)),
+        run.vertical,
+        table,
+    )
+}
+
+fn glyph_width(index: usize, vertical: bool, table: &crate::GlyphTable<'_>) -> Coord {
+    if index >= table.len() {
+        return 1_000;
     }
-    if run.vertical {
-        let left = bbox.left.max(last_bbox.left);
-        let right = bbox.right.min(last_bbox.right);
-        return right > left;
+    let advance = table.advance(index);
+    if vertical {
+        advance.y.abs().max(1_000)
+    } else {
+        advance.x.abs().max(1_000)
     }
-    if (run.orientation % 180) != 0 {
-        let top = bbox.top.min(last_bbox.top);
-        let bottom = bbox.bottom.max(last_bbox.bottom);
-        let gap = (run.origin.y - last.origin.y).abs();
-        return bottom < top && gap <= 2_000_000;
-    }
-    let top = bbox.top.min(last_bbox.top);
-    let bottom = bbox.bottom.max(last_bbox.bottom);
-    if bottom < top {
-        // Boxes overlap; a normal leading jump still starts a new line.
-        let gap = (run.origin.y - last.origin.y).abs();
-        let threshold =
-            (run.font_size.abs().max(last.font_size.abs()) as f64 * 0.75).max(2_000_000.0) as Coord;
-        return gap <= threshold;
-    }
-    false
 }
 
 /// pdfium inserts text objects into the current line by increasing x (it
@@ -286,7 +309,9 @@ fn finish_line(runs: &[TextRun], line: PendingLine) -> Option<TextLine> {
         let run = &runs[index];
         if position > 0 {
             let previous = &runs[line.runs[position - 1].0];
-            if previous.show_object != run.show_object && gap_wants_space(previous, run) {
+            if (previous.show_object != run.show_object && gap_wants_space(previous, run))
+                || line.paint_breaks.binary_search(&(position as u32)).is_ok()
+            {
                 pending_space = !text.is_empty();
             }
         }
@@ -374,6 +399,52 @@ mod tests {
         assert_eq!(text.lines.len(), 2);
         assert_eq!(text.lines[0].text, "A");
         assert_eq!(text.lines[1].text, "B");
+    }
+
+    #[test]
+    fn suppressed_row_break_keeps_paint_order() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = glyph('B', 300 * m, 100 * m, 12);
+        first.text_object = 1;
+        let mut second = glyph('A', 100 * m, 105 * m, 12);
+        second.text_object = 2;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "B A");
+    }
+
+    #[test]
+    fn a_jump_beyond_the_font_band_starts_a_new_line() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = glyph('B', 300 * m, 100 * m, 12);
+        first.text_object = 1;
+        let mut second = glyph('A', 100 * m, 109 * m, 12);
+        second.text_object = 2;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 2);
+        assert_eq!(text.lines[0].text, "B");
+        assert_eq!(text.lines[1].text, "A");
+    }
+
+    #[test]
+    fn a_soft_hyphen_joins_the_next_line() {
+        let mut lines = vec![
+            TextLine {
+                text: "PDF-".to_string(),
+                ..TextLine::default()
+            },
+            TextLine {
+                text: "creation".to_string(),
+                ..TextLine::default()
+            },
+        ];
+        join_hyphenated_lines(&mut lines);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "PDFcreation");
     }
 
     #[test]
