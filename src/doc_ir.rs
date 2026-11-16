@@ -928,25 +928,21 @@ impl TranslationProvider for PerturbationProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Block, Glyph, GlyphFlags, Line, LayoutPage, PageBox, Point, TextRun};
+    use crate::{Block, Glyph, GlyphFlags, GlyphText, Line, LayoutPage, NO_MCID, PageBox, Point, TextRun};
 
     fn glyph(text: &str, font_size: Coord) -> Glyph {
-        let m = MICRO_POINTS_PER_POINT;
         Glyph {
-            text: text.to_string(),
-            gid: 0,
+            text: GlyphText::id(crate::test_intern_text(text)),
             text_object: 0,
-            mcid: None,
-            font: "F1".into(),
+            mcid: NO_MCID,
+            font: crate::test_intern_font("F1"),
             font_size,
             origin: Point::new(0, 0),
             advance: Point::new(0, 0),
             tfs: font_size,
             pen: Point::new(0, 0),
-            trm: [m, 0, 0, m, 0, 0],
+            trm: [font_size, 0, 0, font_size],
             bbox_tight: Rect::new(0, 0, 1000, 1000),
-            bbox_loose: Rect::new(0, 0, 1000, 1000),
-            render_mode: 0,
             dir: crate::TextDirection::Ltr,
             vertical: false,
             rise: 0,
@@ -954,22 +950,48 @@ mod tests {
         }
     }
 
-    fn run(text: &str, font_size: Coord) -> TextRun {
-        TextRun {
+    /// Pushes one run into the page's run table and returns a `Line`
+    /// referencing it (main's compact layout keeps runs in the page, lines
+    /// index them with run_start/run_len).
+    fn line_with_run(
+        page: &mut LayoutPage,
+        text: &str,
+        font_size: Coord,
+        bbox: Rect,
+        baseline: Coord,
+    ) -> Line {
+        let run_start = page.runs.len() as u32;
+        page.runs.push(TextRun {
             text: text.to_string(),
+            font_id: crate::test_intern_font("F1"),
             font: "F1".into(),
             font_size,
             tfs: font_size,
             text_object: 0,
+            show_object: 0,
             mcid: None,
-            origin: Point::new(0, 0),
-            advance: Point::new(0, 0),
+            origin: Point::new(bbox.left, baseline),
+            advance: Point::new(bbox.right - bbox.left, 0),
             dir: crate::TextDirection::Ltr,
             vertical: false,
             rise: 0,
             orientation: 0,
-            glyphs: Vec::new(),
+            glyph_start: 0,
+            glyph_len: 0,
             pending_space: false,
+            spaces: [0; 2],
+            compact: false,
+        });
+        let mcid_start = page.mcids.len() as u32;
+        Line {
+            baseline,
+            orientation: 0,
+            bbox,
+            run_start,
+            run_len: 1,
+            mcid_start,
+            mcid_len: 0,
+            text: text.into(),
         }
     }
 
@@ -982,34 +1004,29 @@ mod tests {
         heading_glyph.origin = Point::new(0, 400 * m);
         let mut body_glyph = glyph("b", 10 * m);
         body_glyph.origin = Point::new(0, 300 * m);
-        page.glyphs = vec![heading_glyph, body_glyph];
+        page.set_glyphs(vec![heading_glyph, body_glyph]);
         page.group();
         // Force the block split the grouping pass may or may not make.
         if page.blocks.len() < 2 {
+            let heading_line =
+                line_with_run(&mut page, "Heading", 24 * m, Rect::new(0, 400 * m, 200 * m, 430 * m), 420 * m);
+            let body_line = line_with_run(
+                &mut page,
+                "Body text follows here.",
+                10 * m,
+                Rect::new(0, 290 * m, 400 * m, 310 * m),
+                300 * m,
+            );
             page.blocks = vec![
                 Block {
                     reading_order: 0,
                     bbox: Rect::new(0, 400 * m, 200 * m, 430 * m),
-                    lines: vec![Line {
-                        baseline: 420 * m,
-                        orientation: 0,
-                        bbox: Rect::new(0, 400 * m, 200 * m, 430 * m),
-                        runs: vec![run("Heading", 24 * m)],
-                        mcids: Vec::new(),
-                        text: "Heading".into(),
-                    }],
+                    lines: vec![heading_line],
                 },
                 Block {
                     reading_order: 1,
                     bbox: Rect::new(0, 290 * m, 400 * m, 310 * m),
-                    lines: vec![Line {
-                        baseline: 300 * m,
-                        orientation: 0,
-                        bbox: Rect::new(0, 290 * m, 400 * m, 310 * m),
-                        runs: vec![run("Body text follows here.", 10 * m)],
-                        mcids: Vec::new(),
-                        text: "Body text follows here.".into(),
-                    }],
+                    lines: vec![body_line],
                 },
             ];
         }
@@ -1113,19 +1130,19 @@ mod tests {
     fn apply_translation_skips_non_content_classes_and_marks_empty() {
         let m = MICRO_POINTS_PER_POINT;
         let mut page = LayoutPage::new(0, PageBox::default());
+        let body_line = line_with_run(
+            &mut page,
+            "Body text.",
+            10 * m,
+            Rect::new(0, 300 * m, 400 * m, 320 * m),
+            310 * m,
+        );
         page.blocks = vec![Block {
             reading_order: 0,
             bbox: Rect::new(0, 300 * m, 400 * m, 320 * m),
-            lines: vec![Line {
-                baseline: 310 * m,
-                orientation: 0,
-                bbox: Rect::new(0, 300 * m, 400 * m, 320 * m),
-                runs: vec![run("Body text.", 10 * m)],
-                mcids: Vec::new(),
-                text: "Body text.".into(),
-            }],
+            lines: vec![body_line],
         }];
-        page.glyphs = vec![glyph("Body text.", 10 * m)];
+        page.set_glyphs(vec![glyph("Body text.", 10 * m)]);
         let mut ir = DocIr::from_layout_pages(std::iter::once(&page), &[792.0]);
         // One paragraph, body class; also inject a header-class paragraph to
         // verify the policy skip.
