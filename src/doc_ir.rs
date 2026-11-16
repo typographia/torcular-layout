@@ -99,6 +99,37 @@ impl SegText {
         })
     }
 
+    /// Builds segmented text from source lines with formula detection:
+    /// a line whose run font is a math face (CMMI/CMSY/MathType/MathJax/
+    /// STIX/AMS/...), or whose non-space characters are dominated by math
+    /// operators, becomes one [`Seg::Placeholder`] (`Formula`, `Keep`) so a
+    /// translation provider never sees it; ordinary lines go through the
+    /// citation carving.  This is the font-regex half of the dev plan's
+    /// "公式区组归" — the S2b head boxes refine it later.
+    pub fn from_source_lines(
+        lines: &[SourceLineSeed<'_>],
+        next_placeholder_id: &mut u32,
+    ) -> Self {
+        let mut segments: Vec<Seg> = Vec::new();
+        for line in lines {
+            if is_formula_line(line.text, line.font) {
+                let id = *next_placeholder_id;
+                *next_placeholder_id += 1;
+                segments.push(Seg::Placeholder(Placeholder {
+                    id,
+                    kind: PlaceholderKind::Formula,
+                    source: 0..0,
+                    text: line.text.to_string(),
+                    render: PlaceholderRender::Keep,
+                }));
+            } else {
+                let carved = SegText::with_citation_placeholders(line.text, next_placeholder_id);
+                segments.extend(carved.segments);
+            }
+        }
+        Self { segments }
+    }
+
     /// Builds segmented text, carving bracketed numeric citations
     /// (`[1]`, `[2,3]`, `[4-7]`) out into [`Seg::Placeholder`] segments so a
     /// translation provider never sees them (they survive verbatim).
@@ -268,6 +299,81 @@ pub struct Association {
 /// From a `[`, recognises a numeric citation `[3]`, `[1,2]`, `[4-7]`,
 /// `[1, 3-5, 9]` (digits, commas, hyphens, spaces only, ≤ 16 bytes).
 /// Returns `(byte_index_after_close, inner_start)` or `None`.
+/// A source line's seed for [`SegText::from_source_lines`]: the joined
+/// run text plus the line's modal font name.
+pub struct SourceLineSeed<'a> {
+    pub text: &'a str,
+    pub font: &'a str,
+}
+
+/// Math typeface name fragments (lowercase substring match on the run
+/// font).  CM*/MathType/MathJax/STIX/AMS symbol faces only carry formula
+/// content in practice; base-14 `Symbol` is excluded because ordinary
+/// documents use it for bullets and dingbats.
+fn is_math_font(font: &str) -> bool {
+    let font = font.to_ascii_lowercase();
+    [
+        "cmmi", "cmsy", "cmex", "cmr?no", "math", "mtmi", "mtsy", "mtex",
+        "mjx", "stix", "xits", "msam", "msbm", "euler", "asana",
+        "latinmodern", "texgyre", "mathematica",
+    ]
+    .iter()
+    .any(|fragment| font.contains(fragment))
+}
+
+/// The share of non-space characters that are math signals (operators,
+/// relations, Greek, superscripts, roots).  Display formulas in ordinary
+/// fonts sit well above 0.5; prose stays near 0 even with an occasional
+/// dash or equals sign.
+fn formula_density(text: &str) -> f64 {
+    let mut total = 0usize;
+    let mut math = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        total += 1;
+        if is_math_char(ch) {
+            math += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        math as f64 / total as f64
+    }
+}
+
+fn is_math_char(ch: char) -> bool {
+    matches!(ch,
+        '=' | '+' | '×' | '·' | '÷' | '±' | '∓' | '≤' | '≥' | '≠' | '≈' | '≡' | '∼' | '∝'
+        | '∑' | '∏' | '∫' | '∮' | '√' | '∛' | '∂' | '∇' | '∞' | '∀' | '∃' | '∈' | '∉' | '∋'
+        | '⊂' | '⊃' | '⊆' | '⊇' | '∪' | '∩' | '∅' | '→' | '←' | '↔' | '⇒' | '⇐' | '↦' | '∘'
+        | 'α'..='ω' | 'Α'..='Ω' | 'ℝ' | 'ℕ' | 'ℤ' | 'ℚ' | 'ℂ'
+        | '⁰'..='⁹' | '⁺' | '⁻' | 'ⁿ' | 'ⁱ' | '₀'..='₉'
+        | '¹' | '²' | '³' | 'ᵢ' | 'ⱼ' | 'ₖ' | 'ₙ' | 'ₘ' | 'ˢ' | 'ₓ'
+        | '⌊' | '⌋' | '⌈' | '⌉' | '⟨' | '⟩' | '‖' | '∠' | '⊥' | '∥'
+    )
+}
+
+/// A line is formula content when its font is a math face, or when the
+/// math-signal density is high AND at least one structural operator
+/// (`=`, relation, big operator) appears — `a - b` in prose must stay
+/// translatable.
+fn is_formula_line(text: &str, font: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if is_math_font(font) {
+        return true;
+    }
+    let density = formula_density(text);
+    let structural = text
+        .chars()
+        .any(|ch| matches!(ch, '=' | '≤' | '≥' | '∑' | '∏' | '∫' | '√' | '→' | '≈' | '≡'));
+    density >= 0.5 && structural
+}
+
 fn citation_span(text: &str, open: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let inner = open + 1;
@@ -673,8 +779,14 @@ pub fn build_paragraphs_full(
             size_pt,
             style_id,
             class,
-            text: SegText::with_citation_placeholders(
-                &group.iter().map(|line| line.text).collect::<Vec<_>>().join("\n"),
+            text: SegText::from_source_lines(
+                &group
+                    .iter()
+                    .map(|line| SourceLineSeed {
+                        text: line.text,
+                        font: line.font.as_str(),
+                    })
+                    .collect::<Vec<_>>(),
                 &mut next_placeholder_id,
             ),
             translation: None,
@@ -1256,5 +1368,106 @@ mod tests {
         assert_eq!(text.translatable_text(), "hello");
         let empty = SegText::plain("   ");
         assert!(empty.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod formula_tests {
+    use super::*;
+
+    #[test]
+    fn math_font_lines_become_formula_placeholders() {
+        let mut id = 100;
+        let seg = SegText::from_source_lines(
+            &[SourceLineSeed { text: "E = mc2 with caveat", font: "CMMI12" }],
+            &mut id,
+        );
+        let placeholder = match seg.segments.first() {
+            Some(Seg::Placeholder(ph)) => ph,
+            other => panic!("expected formula placeholder, got {other:?}"),
+        };
+        assert_eq!(placeholder.kind, PlaceholderKind::Formula);
+        assert_eq!(placeholder.render, PlaceholderRender::Keep);
+        assert_eq!(placeholder.text, "E = mc2 with caveat");
+        // MathJax, MathType and STIX variants match too.
+        for font in ["MathJax_Main", "MTMI-Adobe", "STIXGeneral"] {
+            let seg = SegText::from_source_lines(
+                &[SourceLineSeed { text: "x + 1", font }],
+                &mut 0,
+            );
+            assert!(
+                matches!(seg.segments.first(), Some(Seg::Placeholder(ph))
+                    if ph.kind == PlaceholderKind::Formula),
+                "font {font} should classify as math"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_prose_stays_translatable() {
+        let mut id = 0;
+        let seg = SegText::from_source_lines(
+            &[SourceLineSeed {
+                text: "The value of a - b is given below.",
+                font: "TimesNewRoman",
+            }],
+            &mut id,
+        );
+        assert!(matches!(seg.segments.first(), Some(Seg::Text(_))));
+    }
+
+    #[test]
+    fn high_operator_density_without_font_marks_display_math() {
+        let seg = SegText::from_source_lines(
+            &[SourceLineSeed {
+                text: "∑ i=1..n ⟨aᵢ, bᵢ⟩ ≤ √(∑ aᵢ²)",
+                font: "Helvetica",
+            }],
+            &mut 0,
+        );
+        assert!(matches!(seg.segments.first(), Some(Seg::Placeholder(ph))
+            if ph.kind == PlaceholderKind::Formula));
+    }
+
+    #[test]
+    fn citations_still_carve_inside_text_lines() {
+        let seg = SegText::from_source_lines(
+            &[
+                SourceLineSeed { text: "Prior work [1] agrees.", font: "Helvetica" },
+                SourceLineSeed { text: "x = α + β", font: "CMSY10" },
+            ],
+            &mut 0,
+        );
+        let kinds: Vec<&str> = seg
+            .segments
+            .iter()
+            .map(|s| match s {
+                Seg::Text(_) => "text",
+                Seg::Placeholder(ph) => match ph.kind {
+                    PlaceholderKind::Citation => "citation",
+                    PlaceholderKind::Formula => "formula",
+                    _ => "other",
+                },
+            })
+            .collect();
+        assert_eq!(kinds, vec!["text", "citation", "text", "formula"]);
+    }
+
+    #[test]
+    fn apply_translation_never_sees_formula_segments() {
+        // A mixed paragraph: text + formula + text.  The provider only
+        // receives the prose; the formula placeholder survives untouched.
+        let mut seg = SegText::from_source_lines(
+            &[
+                SourceLineSeed { text: "The energy obeys", font: "Times" },
+                SourceLineSeed { text: "E = ∑ pᵢvᵢ", font: "CMMI10" },
+                SourceLineSeed { text: "under all conditions.", font: "Times" },
+            ],
+            &mut 0,
+        );
+        assert!(seg.translatable_text().contains("The energy obeys"));
+        assert!(!seg.translatable_text().contains('∑'));
+        assert!(seg.display_text().contains('∑'));
+        let _ = &mut seg;
     }
 }
