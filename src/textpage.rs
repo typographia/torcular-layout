@@ -44,7 +44,8 @@ impl LayoutPage {
             return TextPage::default();
         }
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, false, true);
+        let mut runs = build_runs(&table, &self.fonts, false, true);
+        drop_same_text_objects(&mut runs, &table);
         let lines = order_runs(&runs, &table);
         let mut lines: Vec<TextLine> = lines
             .into_iter()
@@ -78,6 +79,131 @@ impl LayoutPage {
         join_hyphenated_lines(&mut lines);
         TextPage { lines }
     }
+}
+
+/// pdfium skips a text object when one of the previous five text objects is
+/// its duplicate (`IsSameAsPreTextObject` / `IsSameTextObject`).  The check
+/// is on paint order and compares object rects, font size, char codes and
+/// position; it runs before line grouping, so the surviving copy is the one
+/// that takes part in the row.
+fn drop_same_text_objects(runs: &mut Vec<TextRun>, table: &crate::GlyphTable<'_>) {
+    if runs.len() < 2 {
+        return;
+    }
+    let mut units: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0;
+    while index < runs.len() {
+        let show = runs[index].show_object;
+        let mut end = index + 1;
+        while end < runs.len() && runs[end].show_object == show {
+            end += 1;
+        }
+        units.push((index, end));
+        index = end;
+    }
+    if units.len() < 2 {
+        return;
+    }
+    let boxes: Vec<Rect> = units
+        .iter()
+        .map(|&(start, end)| {
+            runs[start..end]
+                .iter()
+                .map(|run| run_bbox(run, table))
+                .reduce(Rect::union)
+                .unwrap_or(Rect::ZERO)
+        })
+        .collect();
+    let mut drop = vec![false; units.len()];
+    for current in 0..units.len() {
+        for previous in (current.saturating_sub(5)..current).rev() {
+            let (ps, pe) = units[previous];
+            let (cs, ce) = units[current];
+            if same_text_unit(
+                &runs[ps..pe],
+                &runs[cs..ce],
+                boxes[previous],
+                boxes[current],
+                table,
+            ) {
+                drop[current] = true;
+                break;
+            }
+        }
+    }
+    if !drop.iter().any(|drop| *drop) {
+        return;
+    }
+    let mut kept = std::mem::take(runs);
+    for (unit, &(start, end)) in units.iter().enumerate().rev() {
+        if drop[unit] {
+            kept.drain(start..end);
+        }
+    }
+    *runs = kept;
+}
+
+fn same_text_unit(
+    previous: &[TextRun],
+    current: &[TextRun],
+    previous_box: Rect,
+    current_box: Rect,
+    table: &crate::GlyphTable<'_>,
+) -> bool {
+    let Some(previous_first) = previous.first() else {
+        return false;
+    };
+    let Some(current_first) = current.first() else {
+        return false;
+    };
+    if previous_first.font_size != current_first.font_size {
+        return false;
+    }
+    let previous_glyphs: usize = previous.iter().map(TextRun::glyph_count).sum();
+    let current_glyphs: usize = current.iter().map(TextRun::glyph_count).sum();
+    if previous_glyphs != current_glyphs {
+        return false;
+    }
+    if !previous
+        .iter()
+        .flat_map(|run| run.text.chars())
+        .eq(current.iter().flat_map(|run| run.text.chars()))
+    {
+        return false;
+    }
+    // Empty rects are space-only objects; pdfium has a separate char-list
+    // test there, but those objects do not contribute visible text.
+    if previous_box.is_empty() && current_box.is_empty() {
+        return false;
+    }
+    if !previous_box.is_empty() || !current_box.is_empty() {
+        let left = previous_box.left.max(current_box.left);
+        let bottom = previous_box.bottom.max(current_box.bottom);
+        let right = previous_box.right.min(current_box.right);
+        let top = previous_box.top.min(current_box.top);
+        if right <= left || top <= bottom {
+            return false;
+        }
+        let intersection_width = right - left;
+        let previous_width = previous_box.width().abs();
+        if previous_width > 0
+            && (intersection_width - previous_width).abs() > previous_width / 2
+        {
+            return false;
+        }
+    }
+    let current_last = current.last().expect("checked above");
+    let last_glyph = current_last.glyph_at(current_last.glyph_count().saturating_sub(1));
+    let last_advance = table.advance(last_glyph);
+    let last_width = last_advance.x.abs().max(last_advance.y.abs());
+    let max_pre_size = current_box
+        .width()
+        .abs()
+        .max(current_box.height().abs())
+        .max(current_first.font_size.abs());
+    let dx = (previous_first.origin.x - current_first.origin.x).abs();
+    let dy = (previous_first.origin.y - current_first.origin.y).abs();
+    dx as f64 <= 0.9 * last_width as f64 && dy as f64 <= max_pre_size as f64 / 8.0
 }
 
 fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLine> {
@@ -603,6 +729,30 @@ mod tests {
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
         assert_eq!(text.lines[0].text, "A B");
+    }
+
+    #[test]
+    fn duplicate_text_objects_are_dropped_like_pdfium() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = row_of(['A'; 4], 10 * m, 100 * m, 12, 1);
+        glyphs.extend(row_of(['A'; 4], 10 * m, 100 * m, 12, 2));
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AAAA");
+    }
+
+    #[test]
+    fn distinct_text_objects_are_kept() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = row_of(['A'; 4], 10 * m, 100 * m, 12, 1);
+        glyphs.extend(row_of(['B'; 4], 10 * m, 100 * m, 12, 2));
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AAAA BBBB");
     }
 
     #[test]
