@@ -245,6 +245,12 @@ pub struct Paragraph {
     pub translation: Option<SegText>,
     pub fit: Option<FitResult>,
     pub status: ParagraphStatus,
+    /// The paragraph looks like a table body (many multi-column rows on a
+    /// uniform pitch): the typesetter re-emits each source line at its own
+    /// anchor instead of re-flowing the merged text, which would destroy
+    /// the cell columns.  The line geometry lives in the SourceLine list
+    /// the page builder returns alongside the paragraphs.
+    pub line_anchored: bool,
 }
 
 /// The typesetter's verdict for one paragraph.
@@ -495,6 +501,8 @@ struct FlatLine<'a> {
     size: crate::Coord,
     font: String,
     vertical: bool,
+    /// The line carries a run gap of ≥ 2 em (a table row's cell padding).
+    row_like: bool,
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
@@ -623,19 +631,38 @@ pub fn build_paragraphs_full(
             if line.text.trim().is_empty() {
                 continue;
             }
+            let runs = page.line_runs(line);
+            let size = runs.first().map(|run| run.font_size).unwrap_or(0);
+            let vertical = runs.first().is_some_and(|run| run.vertical);
             lines.push(FlatLine {
                 bbox: line.bbox,
                 baseline: line.baseline,
                 text: line.text.as_str(),
-                size: page.line_runs(line)
-                    .first()
-                    .map(|run| run.font_size)
-                    .unwrap_or(0),
-                font: page.line_runs(line)
+                size,
+                font: runs
                     .first()
                     .map(|run| run.font.to_string())
                     .unwrap_or_default(),
-                vertical: page.line_runs(line).first().is_some_and(|run| run.vertical),
+                vertical,
+                // Row-like: a horizontal line whose runs carry an inter-run
+                // gap of at least two em — the cell padding of a table row
+                // (prose word gaps stay well under one em).
+                row_like: if vertical || size <= 0 {
+                    false
+                } else {
+                    let mut xs: Vec<(Coord, Coord)> = runs
+                        .iter()
+                        .filter(|run| !run.text.trim().is_empty())
+                        .map(|run| (run.origin.x, run.advance.x))
+                        .collect();
+                    xs.sort_by_key(|(x, _)| *x);
+                    let two_em = size * 2;
+                    xs.windows(2).any(|pair| {
+                        let (cur_x, cur_advance) = pair[0];
+                        let (next_x, _) = pair[1];
+                        next_x - (cur_x + cur_advance) >= two_em
+                    })
+                },
             });
         }
     }
@@ -751,6 +778,14 @@ pub fn build_paragraphs_full(
             }
         };
         let line_count = group.len();
+        // Table-body shape: several row-like lines (multi-column rows with
+        // ≥ 2 em cell gaps) on a line-anchored paragraph.  Re-flowing such
+        // a group destroys the cell columns; the typesetter instead re-emits
+        // each source line at its own anchor.
+        let row_like_count = group.iter().filter(|line| line.row_like).count();
+        let line_anchored = line_count >= 3
+            && row_like_count * 5 >= line_count * 3
+            && !group.iter().any(|line| line.vertical);
         let class = guess_class(
             &region,
             (page_height_pt * MICRO_POINTS_PER_POINT as f64) as Coord,
@@ -792,6 +827,7 @@ pub fn build_paragraphs_full(
             translation: None,
             fit: None,
             status: ParagraphStatus::Pending,
+            line_anchored,
         });
     }
     (paragraphs, styles, paragraph_lines)
@@ -1161,6 +1197,14 @@ impl Default for ShiftMockProvider {
 
 impl ShiftMockProvider {
     fn shift_char(ch: char) -> char {
+        // Whitespace stays whitespace: the mock is a layout instrument, and
+        // the line-wrap structure it exists to check is built on whitespace.
+        // Shifting 0x20→0x21 turned every paragraph into one unbreakable
+        // token and the CLCE dual run rendered whole paragraphs as 500-pt
+        // single lines.  Every visible character still traces back by -1.
+        if ch.is_whitespace() {
+            return ch;
+        }
         if ch.is_ascii() {
             if (ch as u32) < 0x7F {
                 char::from_u32(ch as u32 + 1).unwrap_or(ch)
@@ -1369,6 +1413,7 @@ mod tests {
             size: 10 * m,
             font: "F1".to_string(),
             vertical: false,
+            row_like: false,
         };
         let l1 = line("The quick brown fox jumps over", 0, 500 * m);
         let l2 = line("the lazy dog near", 0, 460 * m);
@@ -1474,6 +1519,7 @@ mod tests {
             translation: None,
             fit: None,
             status: ParagraphStatus::Pending,
+            line_anchored: false,
         });
         ir.pages[0].paragraphs.push(Paragraph {
             id: 2,
@@ -1487,6 +1533,7 @@ mod tests {
             translation: None,
             fit: None,
             status: ParagraphStatus::Pending,
+            line_anchored: false,
         });
         ir.apply_translation(&mut PerturbationProvider::new(1, 20, 20));
         assert_eq!(ir.pages[0].paragraphs[0].status, ParagraphStatus::Translated);
@@ -1534,6 +1581,7 @@ mod tests {
             translation: None,
             fit: None,
             status: ParagraphStatus::Pending,
+            line_anchored: false,
         });
         let text_segments_count = ir.pages[0].paragraphs[0].text.segments.len();
         ir.apply_translation(&mut provider);
@@ -1683,18 +1731,20 @@ mod shift_mock_tests {
     #[test]
     fn shift_moves_one_within_each_family_and_saturates() {
         let mut provider = ShiftMockProvider::default();
-        // ASCII: b->c, 空格->!, 数字与标点同样 +1
-        assert_eq!(provider.translate(0, "abc 123"), "bcd!234");
+        // ASCII: b->c；空白保留（换行结构是本仪器要检查的对象）；数字与标点同样 +1
+        assert_eq!(provider.translate(0, "abc 123"), "bcd 234");
         // ASCII 上界 0x7F 饱和：0x7E '~' -> 0x7F, 0x7F 不再进位
         assert_eq!(provider.translate(0, "\u{7e}\u{7f}"), "\u{7f}\u{7f}");
         // 非 ASCII 在 Unicode 内 +1：'中'(U+4E2D) -> U+4E2E
         assert_eq!(provider.translate(0, "\u{4e2d}\u{4e2e}"), "\u{4e2e}\u{4e2f}");
         // char::MAX 饱和
         assert_eq!(provider.translate(0, "\u{10ffff}"), "\u{10ffff}");
+        // 空白逐字保留（普通空格、制表、换行）
+        assert_eq!(provider.translate(0, "a b\tc\nd"), "b c\td\ne");
         // 长度与结构恒等
         let text = "Hello, 世界! 42";
         let out = provider.translate(0, text);
         assert_eq!(text.chars().count(), out.chars().count());
-        assert_eq!(provider.translations, 5);
+        assert_eq!(provider.translations, 6);
     }
 }
