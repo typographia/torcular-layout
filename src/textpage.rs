@@ -30,6 +30,9 @@ pub struct TextPage {
 struct PendingLine {
     runs: Vec<(usize, Rect)>,
     orientation: i32,
+    /// A backward jump that only the loose same-row box accepts switches the
+    /// line to pdfium's paint-order path.
+    paint_order: bool,
 }
 
 impl LayoutPage {
@@ -42,12 +45,12 @@ impl LayoutPage {
         let table = self.table();
         let runs = build_runs(&table, &self.fonts, false);
         let lines = order_runs(&runs, &table);
-        TextPage {
-            lines: lines
-                .into_iter()
-                .filter_map(|line| finish_line(&runs, line))
-                .collect(),
-        }
+        let mut lines: Vec<TextLine> = lines
+            .into_iter()
+            .filter_map(|line| finish_line(&runs, line))
+            .collect();
+        join_hyphenated_lines(&mut lines);
+        TextPage { lines }
     }
 
     /// Runs for one page in paint order, without page-level line grouping.
@@ -67,12 +70,12 @@ impl LayoutPage {
     pub fn text_lines_for_runs(&self, runs: &[TextRun]) -> TextPage {
         let table = self.table();
         let lines = order_runs(runs, &table);
-        TextPage {
-            lines: lines
-                .into_iter()
-                .filter_map(|line| finish_line(runs, line))
-                .collect(),
-        }
+        let mut lines: Vec<TextLine> = lines
+            .into_iter()
+            .filter_map(|line| finish_line(runs, line))
+            .collect();
+        join_hyphenated_lines(&mut lines);
+        TextPage { lines }
     }
 }
 
@@ -107,6 +110,7 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                         .map(|index| (index, run_boxes[index]))
                         .collect(),
                     orientation: first.orientation,
+                    paint_order: false,
                 });
             }
             Some(line) => {
@@ -120,12 +124,23 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                             .map(|index| (index, run_boxes[index]))
                             .collect(),
                         orientation: first.orientation,
+                        paint_order: false,
                     });
                 } else {
-                    for (offset, run) in unit.iter().enumerate() {
-                        let position = insertion_position(run, &line.runs, runs);
+                    let gap = (first.origin.y - last.origin.y).abs();
+                    let normal =
+                        (first.font_size.abs().max(last.font_size.abs()) as f64 * 0.3) as Coord;
+                    let special = first.origin.x < last.origin.x && gap > normal;
+                    if line.paint_order || special {
+                        line.paint_order = true;
                         line.runs
-                            .insert(position, (start + offset, run_boxes[start + offset]));
+                            .extend((start..end).map(|index| (index, run_boxes[index])));
+                    } else {
+                        for (offset, run) in unit.iter().enumerate() {
+                            let position = insertion_position(run, &line.runs, runs);
+                            line.runs
+                                .insert(position, (start + offset, run_boxes[start + offset]));
+                        }
                     }
                 }
             }
@@ -209,6 +224,54 @@ fn insertion_position(run: &TextRun, line: &[(usize, Rect)], runs: &[TextRun]) -
     }
 }
 
+/// pdfium treats a line break at a hyphen as a soft hyphen: the hyphen is
+/// dropped and the following alphanumeric text continues the same line
+/// (`ProcessGenerateCharacter` -> `kHyphen`).  Join those lines after order
+/// construction so the text page matches the pdfium character stream.
+fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
+    let mut index = 0;
+    while index + 1 < lines.len() {
+        let current = lines[index].text.trim_end();
+        let next = lines[index + 1].text.trim_start();
+        if current.ends_with('-') {
+            let previous_char = current[..current.len() - 1].chars().next_back();
+            let next_char = next.chars().next();
+            if previous_char.is_some_and(|ch| ch.is_alphabetic())
+                && next_char.is_some_and(|ch| ch.is_alphanumeric())
+            {
+                let mut text = String::with_capacity(current.len() + next.len());
+                text.push_str(&current[..current.len() - 1]);
+                text.push_str(next);
+                lines[index].text = text;
+                lines[index].bbox = lines[index].bbox.union(lines[index + 1].bbox);
+                lines.remove(index + 1);
+                // Keep scanning from the same line: a word may be hyphenated
+                // more than once across consecutive lines.
+                continue;
+            }
+        }
+        index += 1;
+    }
+}
+
+/// A normal word gap between two separately painted show operators.  pdfium's
+/// `GenerateSpace` is matrix- and glyph-width based; this window covers the
+/// common case and deliberately excludes both kerning-sized gaps and far-apart
+/// objects such as a page number or a second column.
+fn gap_wants_space(previous: &TextRun, run: &TextRun) -> bool {
+    if previous.vertical || run.vertical {
+        return false;
+    }
+    let previous_end = previous.origin.x + previous.advance.x;
+    let gap = run.origin.x as f64 - previous_end as f64;
+    let size = previous.font_size.abs().max(run.font_size.abs()) as f64;
+    if (run.origin.y - previous.origin.y).abs() as f64 > size * 0.3 {
+        // A raised/lowered run is a super/subscript, not a word gap.
+        return false;
+    }
+    gap > size * 0.5 && gap < size * 10.0
+}
+
 fn finish_line(runs: &[TextRun], line: PendingLine) -> Option<TextLine> {
     if line.runs.is_empty() {
         return None;
@@ -219,8 +282,14 @@ fn finish_line(runs: &[TextRun], line: PendingLine) -> Option<TextLine> {
     let first_mcid = runs[line.runs[0].0].mcid;
     let mut mcid_shared = true;
 
-    for &(index, run_box) in &line.runs {
+    for (position, &(index, run_box)) in line.runs.iter().enumerate() {
         let run = &runs[index];
+        if position > 0 {
+            let previous = &runs[line.runs[position - 1].0];
+            if previous.show_object != run.show_object && gap_wants_space(previous, run) {
+                pending_space = !text.is_empty();
+            }
+        }
         bbox = bbox.union(run_box);
         if run.mcid != first_mcid {
             mcid_shared = false;
