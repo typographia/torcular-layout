@@ -241,8 +241,31 @@ pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Ve
         Quarter(u8),
         Straight([f32; 2]),
     }
+    let mut in_curve = vec![false; glyphs.len()];
+    let mut curves: Vec<Vec<usize>> = Vec::new();
+    let mut start = 0;
+    for end in 1..=glyphs.len() {
+        if end < glyphs.len() && continues_glyph(&glyphs[end - 1], &glyphs[end]) {
+            continue;
+        }
+        let run = &glyphs[start..end];
+        let turned = run
+            .iter()
+            .any(|glyph| glyph.direction[0].abs().min(glyph.direction[1].abs()) > 0.15);
+        let varies = run
+            .iter()
+            .any(|glyph| !compatible(run[0].direction, glyph.direction));
+        if run.len() > 1 && turned && varies {
+            in_curve[start..end].fill(true);
+            curves.push((start..end).collect());
+        }
+        start = end;
+    }
     let mut frames: Vec<(FrameKey, Vec<usize>)> = Vec::new();
     for (index, glyph) in glyphs.iter().enumerate() {
+        if in_curve[index] {
+            continue;
+        }
         let u = glyph.direction;
         if u[0].abs().min(u[1].abs()) <= 0.15 {
             let quarter = glyph.quarter.min(3);
@@ -320,8 +343,80 @@ pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Ve
         }
         flows.push((top, lines));
     }
+    for ids in curves {
+        let top = ids
+            .iter()
+            .map(|&index| glyphs[index].rect[1])
+            .fold(f32::INFINITY, f32::min);
+        let mut pen = [0.0f32, 0.0f32];
+        let mut previous: Option<([f32; 2], [f32; 4])> = None;
+        let framed: Vec<FlowGlyph> = ids
+            .iter()
+            .map(|&index| {
+                let glyph = &glyphs[index];
+                let u = glyph.direction;
+                let b = along_rect(glyph.rect, u);
+                if let Some((previous_u, previous_b)) = previous {
+                    let at = along_rect(glyph.rect, previous_u);
+                    pen[0] += at[0] - previous_b[0];
+                    pen[1] += (at[1] + at[3] - previous_b[1] - previous_b[3]) / 2.0;
+                }
+                previous = Some((u, b));
+                let half = (b[3] - b[1]) / 2.0;
+                FlowGlyph {
+                    text: glyph.text.clone(),
+                    rect: [pen[0], pen[1] - half, pen[0] + b[2] - b[0], pen[1] + half],
+                    run: glyph.run,
+                    quarter: 0,
+                    direction: u,
+                }
+            })
+            .collect();
+        let mut lines = arrange(&framed);
+        for line in &mut lines {
+            for glyph in &mut line.glyphs {
+                *glyph = ids[*glyph];
+            }
+        }
+        flows.push((top, lines));
+    }
     flows.sort_by(|a, b| a.0.total_cmp(&b.0));
     flows.into_iter().flat_map(|(_, lines)| lines).collect()
+}
+
+fn continues_glyph(previous: &FlowGlyph, glyph: &FlowGlyph) -> bool {
+    let height = (previous.rect[3] - previous.rect[1])
+        .min(glyph.rect[3] - glyph.rect[1])
+        .max(0.1);
+    let (pcx, pcy) = (
+        (previous.rect[0] + previous.rect[2]) / 2.0,
+        (previous.rect[1] + previous.rect[3]) / 2.0,
+    );
+    let (gcx, gcy) = (
+        (glyph.rect[0] + glyph.rect[2]) / 2.0,
+        (glyph.rect[1] + glyph.rect[3]) / 2.0,
+    );
+    let (dx, dy) = (gcx - pcx, gcy - pcy);
+    let [ux, uy] = previous.direction;
+    let along = dx * ux + dy * uy;
+    let across = -dx * uy + dy * ux;
+    let dot = ux * glyph.direction[0] + uy * glyph.direction[1];
+    dot > 0.0 && along > -height * 2.0 && along < height * 3.0 && across.abs() < height * 0.5
+}
+
+fn along_rect(rect: [f32; 4], u: [f32; 2]) -> [f32; 4] {
+    let project = |x: f32, y: f32| (x * u[0] + y * u[1], -x * u[1] + y * u[0]);
+    let [x0, y0, x1, y1] = rect;
+    let (s0, t0) = project(x0, y0);
+    let (s1, t1) = project(x1, y0);
+    let (s2, t2) = project(x1, y1);
+    let (s3, t3) = project(x0, y1);
+    [
+        s0.min(s1).min(s2).min(s3),
+        t0.min(t1).min(t2).min(t3),
+        s0.max(s1).max(s2).max(s3),
+        t0.max(t1).max(t2).max(t3),
+    ]
 }
 
 fn compatible(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -1425,6 +1520,45 @@ mod tests {
         let mut glyphs = Vec::new();
         angled_word(&mut glyphs, "Angled", 10.0, 10.0, 6.0, u);
         assert_eq!(plain_flows(&glyphs, 300.0, 300.0), "Angled");
+    }
+
+    #[test]
+    fn curved_text_uses_the_unrolled_pen() {
+        let radius = 90.0f32;
+        let step = 6.0 / radius;
+        let mut glyphs = Vec::new();
+        for (index, ch) in "Curved".chars().enumerate() {
+            let angle = -0.4 + step * index as f32;
+            let (sin, cos) = angle.sin_cos();
+            let center = [150.0 + radius * cos, 150.0 + radius * sin];
+            let u = [-sin, cos];
+            let n = [-u[1], u[0]];
+            let corners = [(-3.0, -5.0), (3.0, -5.0), (3.0, 5.0), (-3.0, 5.0)].map(|(a, b)| {
+                [
+                    center[0] + u[0] * a + n[0] * b,
+                    center[1] + u[1] * a + n[1] * b,
+                ]
+            });
+            glyphs.push(FlowGlyph {
+                text: ch.to_string(),
+                rect: [
+                    corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min),
+                    corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min),
+                    corners
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f32::NEG_INFINITY, f32::max),
+                    corners
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f32::NEG_INFINITY, f32::max),
+                ],
+                run: 0,
+                quarter: 0,
+                direction: u,
+            });
+        }
+        assert_eq!(plain_flows(&glyphs, 300.0, 300.0), "Curved");
     }
 
     #[test]
