@@ -173,6 +173,7 @@ pub mod pdfjs_bidi;
 #[cfg(feature = "pdfjs-bidi")]
 mod pdfjs_bidi_tables;
 
+mod flow;
 mod textpage;
 pub use textpage::{TextLine, TextPage};
 

@@ -6,7 +6,7 @@
 //! one line, and sorts the objects on a line by x.  This module builds that
 //! order directly from runs, without constructing [`crate::Block`]s.
 
-use crate::{axis_baseline, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect, TextRun};
+use crate::{axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect, TextRun};
 
 /// One extracted text line in pdfium's order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,6 +65,70 @@ impl LayoutPage {
         }
         let table = self.table();
         build_runs(&table, &self.fonts, false, true)
+    }
+
+    /// Build the page's lines in pdfcraft's Flow reading order: segments,
+    /// blocks, then columns.  This is an optional third order; `--order
+    /// pdfium` remains the default.
+    pub fn build_pdfcraft_text_page(&self) -> TextPage {
+        if self.glyphs.is_empty() {
+            return TextPage::default();
+        }
+        let table = self.table();
+        let mut glyphs = Vec::with_capacity(table.len());
+        for index in 0..table.len() {
+            glyphs.push(crate::flow::FlowGlyph {
+                text: self.text(table.text(index)),
+                rect: crate::flow::view_rect(table.bbox_tight(index)),
+            });
+        }
+        let mut lines = Vec::new();
+        for flow_line in crate::flow::arrange(&glyphs) {
+            let mut text = String::new();
+            let mut bbox = Rect::ZERO;
+            let mut first = true;
+            let mut baseline = 0;
+            let mut orientation = 0;
+            let mut mcid = None;
+            let mut mcid_shared = true;
+            for (position, &index) in flow_line.glyphs.iter().enumerate() {
+                let glyph_text = &glyphs[index].text;
+                if flow_line
+                    .space_before
+                    .get(position)
+                    .copied()
+                    .unwrap_or(false)
+                    && !text.is_empty()
+                    && !text.ends_with(' ')
+                    && !glyph_text.starts_with(char::is_whitespace)
+                {
+                    text.push(' ');
+                }
+                text.push_str(glyph_text);
+                let style = table.style(index);
+                let glyph_box = table.bbox_tight(index);
+                if first {
+                    bbox = glyph_box;
+                    baseline = axis_baseline(table.origin(index), style.axis());
+                    orientation = axis_orientation(style.axis());
+                    mcid = style.mcid();
+                    first = false;
+                } else {
+                    bbox = bbox.union(glyph_box);
+                    if style.mcid() != mcid {
+                        mcid_shared = false;
+                    }
+                }
+            }
+            lines.push(TextLine {
+                text,
+                bbox,
+                baseline,
+                orientation,
+                mcid: if mcid_shared { mcid } else { None },
+            });
+        }
+        TextPage { lines }
     }
 
     /// Order a selected run set like pdfium, using this page's glyph table for
@@ -729,6 +793,20 @@ mod tests {
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
         assert_eq!(text.lines[0].text, "A B");
+    }
+
+    #[test]
+    fn pdfcraft_flow_reads_columns_left_then_right() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = row_of(['A'; 4], 10 * m, 100 * m, 12, 1);
+        glyphs.extend(row_of(['B'; 4], 300 * m, 100 * m, 12, 2));
+        glyphs.extend(row_of(['C'; 4], 10 * m, 86 * m, 12, 3));
+        glyphs.extend(row_of(['D'; 4], 300 * m, 86 * m, 12, 4));
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfcraft_text_page();
+        let lines: Vec<&str> = text.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(lines, ["AAAA", "CCCC", "BBBB", "DDDD"]);
     }
 
     #[test]

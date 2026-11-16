@@ -1,0 +1,581 @@
+//! pdfcraft's Flow reading order: segments, blocks, then columns.
+//!
+//! Ported from `pdfcraft/crates/render/src/text/layout.rs` (pinned reference).
+//! pdfcraft lays glyphs out in view space (y down); Torcular passes the same
+//! boxes after converting its user-space tight bboxes to points.  The
+//! collision/curve machinery that pdfcraft uses for glyph placement is not
+//! needed for the common horizontal flow and is left out; segment, block and
+//! column construction follows the reference.
+
+/// One glyph in view space: `[left, top, right, bottom]` in points, y down.
+#[derive(Clone, Debug)]
+pub(crate) struct FlowGlyph {
+    pub text: String,
+    pub rect: [f32; 4],
+}
+
+/// One emitted flow line: glyph indices into the input slice in reading order,
+/// with a word space before the glyph at each true position.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FlowLine {
+    pub glyphs: Vec<usize>,
+    pub space_before: Vec<bool>,
+}
+
+struct Seg {
+    glyphs: Vec<usize>,
+    bbox: [f32; 4],
+    h: f32,
+}
+
+impl Seg {
+    fn new(glyph: usize, bbox: [f32; 4], h: f32) -> Self {
+        Self {
+            glyphs: vec![glyph],
+            bbox,
+            h,
+        }
+    }
+
+    fn cy(&self) -> f32 {
+        (self.bbox[1] + self.bbox[3]) / 2.0
+    }
+
+    fn extend_box(&mut self, bbox: &[f32; 4], h: f32) {
+        if h > self.h * 1.15 || is_script_on(bbox, h, &self.bbox, self.h) {
+            self.bbox[1] = bbox[1];
+            self.bbox[3] = bbox[3];
+        } else if !(self.h > h * 1.15 || is_script_on(&self.bbox, self.h, bbox, h)) {
+            self.bbox[1] = self.bbox[1].min(bbox[1]);
+            self.bbox[3] = self.bbox[3].max(bbox[3]);
+        }
+        self.bbox[0] = self.bbox[0].min(bbox[0]);
+        self.bbox[2] = self.bbox[2].max(bbox[2]);
+        self.h = self.h.max(h);
+    }
+
+    fn merge(&mut self, other: Seg) {
+        self.extend_box(&other.bbox, other.h);
+        self.glyphs.extend(other.glyphs);
+    }
+}
+
+/// Whether `(script_bbox, script_h)` is a superscript or subscript on
+/// `(host_bbox, host_h)`.  Ported verbatim from pdfcraft.
+fn is_script_on(host_bbox: &[f32; 4], host_h: f32, script_bbox: &[f32; 4], script_h: f32) -> bool {
+    let host_cy = (host_bbox[1] + host_bbox[3]) / 2.0;
+    let script_cy = (script_bbox[1] + script_bbox[3]) / 2.0;
+    let script_w = script_bbox[2] - script_bbox[0];
+    let host_w = host_bbox[2] - host_bbox[0];
+    let smaller = script_h >= host_h * 0.45
+        && script_w < host_h * 3.0
+        && (script_h < host_h * 0.9 || (script_h <= host_h && host_w > script_w));
+    if !smaller {
+        return false;
+    }
+    if script_cy < host_cy {
+        host_cy - script_cy >= host_h * 0.12
+            && host_cy - script_cy < host_h * 0.7
+            && host_bbox[3] - script_bbox[3] >= host_h * 0.15
+            && script_bbox[3] > host_bbox[1] + host_h * 0.25
+    } else {
+        script_cy - host_cy >= host_h * 0.12
+            && script_cy - host_cy < host_h * 0.5
+            && script_bbox[3] > host_bbox[3]
+            && host_bbox[3] > script_bbox[1] + script_h * 0.5
+            && script_bbox[1] >= host_bbox[1] - script_h * 0.2
+    }
+}
+
+fn union(a: &mut [f32; 4], b: &[f32; 4]) {
+    a[0] = a[0].min(b[0]);
+    a[1] = a[1].min(b[1]);
+    a[2] = a[2].max(b[2]);
+    a[3] = a[3].max(b[3]);
+}
+
+fn is_rtl(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x08FF
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
+
+fn is_complex(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x0900..=0x0DFF | 0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF
+    )
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2E80..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x3134F
+            | 0x1100..=0x11FF
+    )
+}
+
+/// Lay out `glyphs` in pdfcraft's reading order.  Returned glyph indices are
+/// positions in the input slice; each line is one segment.
+pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
+    // Drop redrawn glyphs: the same character at (almost) the same place.
+    let mut keep = vec![true; glyphs.len()];
+    for i in 1..glyphs.len() {
+        let g = &glyphs[i];
+        let h = (g.rect[3] - g.rect[1]).max(0.1);
+        let w = g.rect[2] - g.rect[0];
+        let dx = if w > 0.0 {
+            (h * 0.2).min(w * 0.5)
+        } else {
+            h * 0.2
+        };
+        for j in (i.saturating_sub(4)..i).rev() {
+            let p = &glyphs[j];
+            if keep[j]
+                && p.text == g.text
+                && (p.rect[0] - g.rect[0]).abs() < dx
+                && (p.rect[1] - g.rect[1]).abs() < h * 0.2
+            {
+                keep[i] = false;
+                break;
+            }
+        }
+    }
+    let kept: Vec<usize> = (0..glyphs.len()).filter(|index| keep[*index]).collect();
+    if kept.is_empty() {
+        return Vec::new();
+    }
+    let glyph_at = |index: usize| &glyphs[kept[index]];
+    let height = |index: usize| (glyph_at(index).rect[3] - glyph_at(index).rect[1]).max(0.1);
+    let cy = |index: usize| (glyph_at(index).rect[1] + glyph_at(index).rect[3]) / 2.0;
+
+    // 1. Segments in content order.
+    let mut segs: Vec<Seg> = Vec::new();
+    for i in 0..kept.len() {
+        let rect = glyph_at(i).rect;
+        let hi = height(i);
+        let cont = segs.last().is_some_and(|seg| {
+            let Some(&p) = seg.glyphs.last() else {
+                return false;
+            };
+            let ph = height(p).min(hi);
+            let sh = seg.h.min(hi);
+            let gap = rect[0] - glyph_at(p).rect[2];
+            let centre_limit = if gap.abs() < ph {
+                height(p).max(hi) * 0.5
+            } else {
+                ph * 0.5
+            };
+            let same_line = ((cy(i) - cy(p)).abs() < centre_limit && gap < ph * 3.0)
+                || ((cy(i) - seg.cy()).abs() < sh * 0.3
+                    && (seg.h / hi - 1.0).abs() < 0.35
+                    && gap < sh * 3.0);
+            let on_seg = gap < seg.h * 1.2
+                && (is_script_on(&seg.bbox, seg.h, &rect, hi)
+                    || is_script_on(&rect, hi, &seg.bbox, seg.h));
+            (same_line || on_seg) && rect[0] > glyph_at(p).rect[0] - sh * 2.0
+        });
+        if cont {
+            if let Some(seg) = segs.last_mut() {
+                seg.glyphs.push(i);
+                seg.extend_box(&rect, hi);
+            }
+        } else {
+            segs.push(Seg::new(i, rect, hi));
+        }
+    }
+
+    // 2. Merge same-baseline segments that nearly touch, then attach remaining
+    // superscript/subscript segments to the closest host line.
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for a in 0..segs.len() {
+            for b in 0..segs.len() {
+                if a == b {
+                    continue;
+                }
+                let (sa, sb) = (&segs[a], &segs[b]);
+                let h = sa.h.min(sb.h);
+                let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
+                if (sa.cy() - sb.cy()).abs() < h * 0.3
+                    && (sa.h / sb.h - 1.0).abs() < 0.35
+                    && gap < h * 1.2
+                {
+                    let sb = segs.remove(b);
+                    let a = if b < a { a - 1 } else { a };
+                    segs[a].merge(sb);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !merged {
+            let mut b = 0;
+            while b < segs.len() {
+                let sb = &segs[b];
+                let best_host = (0..segs.len())
+                    .filter(|&a| {
+                        if a == b {
+                            return false;
+                        }
+                        let sa = &segs[a];
+                        let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
+                        sa.bbox[2] - sa.bbox[0] > sb.bbox[2] - sb.bbox[0]
+                            && gap < sa.h * 1.2
+                            && is_script_on(&sa.bbox, sa.h, &sb.bbox, sb.h)
+                    })
+                    .min_by(|&a1, &a2| {
+                        (segs[a1].cy() - sb.cy())
+                            .abs()
+                            .total_cmp(&(segs[a2].cy() - sb.cy()).abs())
+                    });
+                if let Some(a) = best_host {
+                    let sb = segs.remove(b);
+                    let a = if b < a { a - 1 } else { a };
+                    segs[a].merge(sb);
+                    merged = true;
+                } else {
+                    b += 1;
+                }
+            }
+        }
+    }
+
+    // 3. Blocks.
+    let mut by_top: Vec<usize> = (0..segs.len()).collect();
+    by_top.sort_by(|a, b| segs[*a].bbox[1].total_cmp(&segs[*b].bbox[1]));
+    let mut blocks: Vec<(Vec<usize>, [f32; 4])> = Vec::new();
+    for si in by_top {
+        let s = &segs[si];
+        let target = blocks.iter().position(|(members, bb)| {
+            let Some(&m) = members.last() else {
+                return false;
+            };
+            let last = &segs[m];
+            let vgap = s.bbox[1] - last.bbox[3];
+            let overlap = s.bbox[2].min(bb[2]) - s.bbox[0].max(bb[0]);
+            let minw = (s.bbox[2] - s.bbox[0]).min(bb[2] - bb[0]).max(1.0);
+            vgap > -last.h * 0.5
+                && vgap < last.h.max(s.h) * 1.1
+                && overlap > minw * 0.3
+                && (last.h / s.h - 1.0).abs() < 0.6
+        });
+        match target {
+            Some(b) => {
+                blocks[b].0.push(si);
+                let bb = s.bbox;
+                union(&mut blocks[b].1, &bb);
+            }
+            None => blocks.push((vec![si], s.bbox)),
+        }
+    }
+
+    // 4. Block order: columns read left to right, but a column continues past
+    // paragraph gaps.
+    let mut remaining: Vec<usize> = (0..blocks.len()).collect();
+    let mut block_order: Vec<usize> = Vec::with_capacity(blocks.len());
+    let beside_left = |cb: &[f32; 4], lb: &[f32; 4]| {
+        let v = lb[3].min(cb[3]) - lb[1].max(cb[1]);
+        lb[2] <= cb[0] + 1.0 && v > 0.5 * (lb[3] - lb[1]).min(cb[3] - cb[1])
+    };
+    let first_line = |b: usize| {
+        blocks[b]
+            .0
+            .first()
+            .and_then(|&s| segs.get(s))
+            .map_or(blocks[b].1, |s| s.bbox)
+    };
+    while let Some(&top) = remaining
+        .iter()
+        .min_by(|a, b| blocks[**a].1[1].total_cmp(&blocks[**b].1[1]))
+    {
+        let next_in_column = block_order.last().and_then(|&prev| {
+            let pb = blocks[prev].1;
+            let pl = blocks[prev]
+                .0
+                .last()
+                .and_then(|&s| segs.get(s))
+                .map_or(pb, |s| s.bbox);
+            let tol = (pl[3] - pl[1]).max(0.1) * 0.5;
+            let c = remaining
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    let cb = blocks[c].1;
+                    let overlap = cb[2].min(pb[2]) - cb[0].max(pb[0]);
+                    let minw = (cb[2] - cb[0]).min(pb[2] - pb[0]).max(1.0);
+                    cb[1] >= pb[3] - tol && overlap > minw * 0.3
+                })
+                .min_by(|a, b| blocks[*a].1[1].total_cmp(&blocks[*b].1[1]))?;
+            let cb = blocks[c].1;
+            if cb[1] - pb[3] >= tol * 5.0 {
+                return None;
+            }
+            let cl = first_line(c);
+            let blocked = remaining.iter().any(|&r| {
+                if r == c {
+                    return false;
+                }
+                let rb = blocks[r].1;
+                let rl = first_line(r);
+                let shared = rl[3].min(cl[3]) - rl[1].max(cl[1]);
+                let row = shared > 0.3 * (rl[3] - rl[1]).max(cl[3] - cl[1]);
+                (rb[1] < cb[1] && rb[2].min(cb[2]) > rb[0].max(cb[0]))
+                    || beside_left(&cb, &rb)
+                    || row
+            });
+            (!blocked).then_some(c)
+        });
+        let pick = next_in_column.unwrap_or_else(|| {
+            let tb = blocks[top].1;
+            remaining
+                .iter()
+                .copied()
+                .filter(|c| beside_left(&tb, &blocks[*c].1))
+                .min_by(|a, b| blocks[*a].1[0].total_cmp(&blocks[*b].1[0]))
+                .unwrap_or(top)
+        });
+        remaining.retain(|r| *r != pick);
+        block_order.push(pick);
+    }
+
+    // 5. Emit each segment in block order.
+    let mut lines = Vec::with_capacity(segs.len());
+    for b in block_order {
+        for &si in &blocks[b].0 {
+            let seg = &segs[si];
+            let mut placed = seg.glyphs.clone();
+            // pdfcraft places a normal line's glyphs by x.  Runs that collide
+            // are handled by pdfcraft's union-find; the duplicate filter above
+            // removes the common shadow-copy case.
+            placed.sort_by(|a, b| {
+                glyph_at(*a).rect[0]
+                    .total_cmp(&glyph_at(*b).rect[0])
+                    .then_with(|| a.cmp(b))
+            });
+            let h = seg.h;
+            let mut gaps: Vec<f32> = placed
+                .windows(2)
+                .enumerate()
+                .filter_map(|(w, pair)| {
+                    let &[p, c] = pair else {
+                        return None;
+                    };
+                    let (p, c) = (glyph_at(p), glyph_at(c));
+                    if p.text == c.text
+                        && p.text
+                            .chars()
+                            .all(|ch| !ch.is_alphanumeric() && !ch.is_whitespace())
+                    {
+                        let before = placed[..w]
+                            .iter()
+                            .rev()
+                            .take(3)
+                            .take_while(|&&index| glyph_at(index).text == p.text)
+                            .count();
+                        let after = placed[w + 2..]
+                            .iter()
+                            .take(3)
+                            .take_while(|&&index| glyph_at(index).text == p.text)
+                            .count();
+                        if before + after >= 3 {
+                            return None;
+                        }
+                    }
+                    Some(c.rect[0] - p.rect[2])
+                })
+                .collect();
+            gaps.sort_by(f32::total_cmp);
+            let typical = gaps.get(gaps.len() / 3).copied().unwrap_or(0.0).max(0.0);
+            let threshold = (typical + h * 0.15).max(h * 0.15);
+            let mut space_before = vec![false; placed.len()];
+            for (w, pair) in placed.windows(2).enumerate() {
+                let &[p, c] = pair else {
+                    continue;
+                };
+                let (p, c) = (glyph_at(p), glyph_at(c));
+                let gap = c.rect[0] - p.rect[2];
+                let cjk = p.text.chars().any(is_cjk) && c.text.chars().any(is_cjk) && gap < h * 0.5;
+                let tight_cluster = (p.text.chars().any(is_complex)
+                    || c.text.chars().any(is_complex))
+                    && gap < h * 0.6;
+                space_before[w + 1] = gap > threshold
+                    && !cjk
+                    && !tight_cluster
+                    && !p.text.trim().is_empty()
+                    && !c.text.trim().is_empty();
+            }
+            // Right-to-left glyphs are reversed within their run so the text
+            // comes out in logical order.  This mirrors pdfcraft's logical
+            // copy for the common case of one RTL run in the line.
+            if placed
+                .iter()
+                .any(|&index| glyph_at(index).text.chars().any(is_rtl))
+            {
+                let mut start = 0;
+                while start < placed.len() {
+                    if !glyph_at(placed[start]).text.chars().any(is_rtl) {
+                        start += 1;
+                        continue;
+                    }
+                    let mut end = start + 1;
+                    while end < placed.len() && glyph_at(placed[end]).text.chars().any(is_rtl) {
+                        end += 1;
+                    }
+                    placed[start..end].reverse();
+                    space_before[start..end].reverse();
+                    start = end;
+                }
+            }
+            lines.push(FlowLine {
+                glyphs: placed.iter().map(|&index| kept[index]).collect(),
+                space_before,
+            });
+        }
+    }
+    lines
+}
+
+/// Convert a Torcular user-space bbox to pdfcraft's view-space points.
+pub(crate) fn view_rect(rect: crate::Rect) -> [f32; 4] {
+    const SCALE: f64 = 1.0 / 1_000_000.0;
+    [
+        (rect.left as f64 * SCALE) as f32,
+        -(rect.top as f64 * SCALE) as f32,
+        (rect.right as f64 * SCALE) as f32,
+        -(rect.bottom as f64 * SCALE) as f32,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn em_box(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> FlowGlyph {
+        FlowGlyph {
+            text: text.into(),
+            rect: [x0, y0, x1, y1],
+        }
+    }
+
+    fn word(glyphs: &mut Vec<FlowGlyph>, text: &str, x: f32, y: f32, advance: f32) {
+        for (index, ch) in text.chars().enumerate() {
+            let x0 = x + index as f32 * advance;
+            glyphs.push(em_box(&ch.to_string(), x0, y, x0 + 6.0, y + 10.0));
+        }
+    }
+
+    fn plain(glyphs: &[FlowGlyph]) -> String {
+        let mut out = String::new();
+        for (line_index, line) in arrange(glyphs).iter().enumerate() {
+            if line_index > 0 {
+                out.push('\n');
+            }
+            for (position, &glyph) in line.glyphs.iter().enumerate() {
+                if line.space_before.get(position).copied().unwrap_or(false) {
+                    out.push(' ');
+                }
+                out.push_str(&glyphs[glyph].text);
+            }
+        }
+        out
+    }
+
+    fn lines(at: &[(&str, f32, f32)]) -> String {
+        let mut glyphs = Vec::new();
+        for &(text, x, y) in at {
+            word(&mut glyphs, text, x, y, 6.0);
+        }
+        plain(&glyphs)
+    }
+
+    #[test]
+    fn two_columns_read_left_then_right_when_interleaved() {
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "Left1", 10.0, 10.0, 6.0);
+        word(&mut glyphs, "Right1", 200.0, 10.0, 6.0);
+        word(&mut glyphs, "Left2", 10.0, 24.0, 6.0);
+        word(&mut glyphs, "Right2", 200.0, 24.0, 6.0);
+        assert_eq!(plain(&glyphs), "Left1\nLeft2\nRight1\nRight2");
+    }
+
+    #[test]
+    fn a_column_reads_on_past_a_paragraph_gap() {
+        let two = [
+            ("Heading", 10.0, 10.0),
+            ("A1", 10.0, 30.0),
+            ("A2", 10.0, 44.0),
+            ("A3", 10.0, 58.0),
+            ("B1", 10.0, 82.0),
+            ("B2", 10.0, 96.0),
+            ("B3", 200.0, 30.0),
+            ("B4", 200.0, 44.0),
+            ("C1", 200.0, 68.0),
+            ("C2", 200.0, 82.0),
+        ];
+        assert_eq!(lines(&two), "Heading\nA1\nA2\nA3\nB1\nB2\nB3\nB4\nC1\nC2");
+        let three = [
+            ("A1", 10.0, 10.0),
+            ("A2", 10.0, 24.0),
+            ("B1", 10.0, 48.0),
+            ("C1", 150.0, 10.0),
+            ("D1", 150.0, 38.0),
+            ("D2", 150.0, 52.0),
+            ("E1", 290.0, 10.0),
+            ("E2", 290.0, 24.0),
+            ("E3", 290.0, 38.0),
+            ("F1", 290.0, 62.0),
+        ];
+        assert_eq!(lines(&three), "A1\nA2\nB1\nC1\nD1\nD2\nE1\nE2\nE3\nF1");
+    }
+
+    #[test]
+    fn a_full_width_line_ends_the_columns_above_it() {
+        let page = [
+            ("L1", 10.0, 10.0),
+            ("L2", 10.0, 24.0),
+            ("L3", 10.0, 48.0),
+            ("R1", 200.0, 10.0),
+            ("R2", 200.0, 38.0),
+            ("Fullwidthheading", 10.0, 80.0),
+            ("L4", 10.0, 110.0),
+            ("L5", 10.0, 124.0),
+            ("L6", 10.0, 148.0),
+            ("R3", 200.0, 110.0),
+            ("R4", 200.0, 138.0),
+            ("Fullwidthfootnote", 10.0, 200.0),
+        ];
+        let mut glyphs = Vec::new();
+        for &(text, x, y) in &page {
+            let advance = if text.len() > 2 { 18.0 } else { 6.0 };
+            word(&mut glyphs, text, x, y, advance);
+        }
+        assert_eq!(
+            plain(&glyphs),
+            "L1\nL2\nL3\nR1\nR2\nFullwidthheading\nL4\nL5\nL6\nR3\nR4\nFullwidthfootnote"
+        );
+    }
+
+    #[test]
+    fn table_rows_apart_still_read_across() {
+        let rows = [
+            ("Name", 10.0, 10.0),
+            ("Qty", 100.0, 10.0),
+            ("Apple", 10.0, 34.0),
+            ("12", 100.0, 34.0),
+            ("Pear", 10.0, 58.0),
+            ("7", 100.0, 58.0),
+        ];
+        assert_eq!(lines(&rows), "Name\nQty\nApple\n12\nPear\n7");
+    }
+}
