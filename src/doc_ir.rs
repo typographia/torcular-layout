@@ -251,6 +251,10 @@ pub struct Paragraph {
     /// the cell columns.  The line geometry lives in the SourceLine list
     /// the page builder returns alongside the paragraphs.
     pub line_anchored: bool,
+    /// Any member line is vertical/rotated: line-anchored emission is a
+    /// horizontal placement, so vertical lines must stay on the reflow
+    /// path (their SourceLine "baseline" is the x-projection, not a y).
+    pub has_vertical_line: bool,
 }
 
 /// The typesetter's verdict for one paragraph.
@@ -514,6 +518,11 @@ pub struct SourceLine {
     /// Line-left x and baseline y, in points (page space).
     pub x_pt: f64,
     pub baseline_pt: f64,
+    /// The line's ink width in points (bbox width) — the width the
+    /// original typography filled.  Line-anchored emission normalises the
+    /// translated line to this width with a horizontal text-matrix scale,
+    /// so the clone reproduces the source line rhythm exactly.
+    pub width_pt: f64,
     /// The source font's resource name (page /Resources /Font key).
     pub font: String,
     pub size_pt: f64,
@@ -783,9 +792,10 @@ pub fn build_paragraphs_full(
         // a group destroys the cell columns; the typesetter instead re-emits
         // each source line at its own anchor.
         let row_like_count = group.iter().filter(|line| line.row_like).count();
+        let has_vertical_line = group.iter().any(|line| line.vertical);
         let line_anchored = line_count >= 3
             && row_like_count * 5 >= line_count * 3
-            && !group.iter().any(|line| line.vertical);
+            && !has_vertical_line;
         let class = guess_class(
             &region,
             (page_height_pt * MICRO_POINTS_PER_POINT as f64) as Coord,
@@ -801,6 +811,8 @@ pub fn build_paragraphs_full(
                     text: line.text.to_string(),
                     x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
                     baseline_pt: line.baseline as f64 / MICRO_POINTS_PER_POINT as f64,
+                    width_pt: (line.bbox.right - line.bbox.left) as f64
+                        / MICRO_POINTS_PER_POINT as f64,
                     font: line.font.clone(),
                     size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
                 })
@@ -828,6 +840,7 @@ pub fn build_paragraphs_full(
             fit: None,
             status: ParagraphStatus::Pending,
             line_anchored,
+            has_vertical_line,
         });
     }
     (paragraphs, styles, paragraph_lines)
@@ -1520,6 +1533,7 @@ mod tests {
             fit: None,
             status: ParagraphStatus::Pending,
             line_anchored: false,
+            has_vertical_line: false,
         });
         ir.pages[0].paragraphs.push(Paragraph {
             id: 2,
@@ -1534,6 +1548,7 @@ mod tests {
             fit: None,
             status: ParagraphStatus::Pending,
             line_anchored: false,
+            has_vertical_line: false,
         });
         ir.apply_translation(&mut PerturbationProvider::new(1, 20, 20));
         assert_eq!(ir.pages[0].paragraphs[0].status, ParagraphStatus::Translated);
@@ -1582,6 +1597,7 @@ mod tests {
             fit: None,
             status: ParagraphStatus::Pending,
             line_anchored: false,
+            has_vertical_line: false,
         });
         let text_segments_count = ir.pages[0].paragraphs[0].text.segments.len();
         ir.apply_translation(&mut provider);
