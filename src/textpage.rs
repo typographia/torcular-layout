@@ -591,6 +591,21 @@ mod tests {
     }
 
     #[test]
+    fn pdfium_mode_keeps_a_generated_tj_space() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = glyph('A', 10 * m, 100 * m, 12);
+        first.text_object = 1;
+        let mut second = glyph('B', 17 * m, 100 * m, 12);
+        second.text_object = 1;
+        second.flags.set_synthetic_space_before(true);
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "A B");
+    }
+
+    #[test]
     fn non_overlapping_object_rects_end_the_line() {
         let m = MICRO_POINTS_PER_POINT;
         let mut page = LayoutPage::new(1, PageBox::default());

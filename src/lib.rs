@@ -195,6 +195,7 @@ const FLAG_UNICODE_MAP_ERROR: u8 = 1 << 2;
 const FLAG_INVISIBLE: u8 = 1 << 3;
 const FLAG_ACTUAL_TEXT: u8 = 1 << 4;
 const FLAG_PAINT_DUPLICATE: u8 = 1 << 5;
+const FLAG_SYNTHETIC_SPACE_BEFORE: u8 = 1 << 6;
 
 macro_rules! glyph_flag {
     ($get:ident, $set:ident, $bit:ident) => {
@@ -222,6 +223,11 @@ impl GlyphFlags {
     glyph_flag!(invisible, set_invisible, FLAG_INVISIBLE);
     glyph_flag!(actual_text, set_actual_text, FLAG_ACTUAL_TEXT);
     glyph_flag!(paint_duplicate, set_paint_duplicate, FLAG_PAINT_DUPLICATE);
+    glyph_flag!(
+        synthetic_space_before,
+        set_synthetic_space_before,
+        FLAG_SYNTHETIC_SPACE_BEFORE
+    );
 }
 
 #[derive(Serialize)]
@@ -1389,6 +1395,12 @@ fn build_runs(
                 }
             }
             if !compact_text || !run.compact {
+                if pdfium
+                    && glyph.flags.synthetic_space_before()
+                    && !run.text.ends_with(' ')
+                {
+                    run.text.push(' ');
+                }
                 push_glyph_text(texts, glyph.text, &mut run.text);
             }
             run.advance.x += advance.x;
@@ -1404,6 +1416,9 @@ fn build_runs(
             let mut text = String::new();
             if !compact_text {
                 text = String::with_capacity(128);
+                if pdfium && glyph.flags.synthetic_space_before() {
+                    text.push(' ');
+                }
                 push_glyph_text(texts, glyph.text, &mut text);
             }
             runs.push(TextRun {
