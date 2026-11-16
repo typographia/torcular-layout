@@ -1393,9 +1393,11 @@ fn build_runs(
             {
                 if is_zero_width_mark {
                     true
-                } else if run.vertical {
-                    follows_advance(run, origin)
                 } else {
+                    // Vertical text uses the same pdf.js windows as
+                    // horizontal text: the negative-space, tracking-space and
+                    // space-in-flow factors are applied on the writing axis,
+                    // and VERTICAL_SHIFT_RATIO on the perpendicular axis.
                     let ws_before = if run.glyph_len >= 2 {
                         let last = run.glyph_at(run.glyph_count() - 1);
                         let second_last = last - 1;
@@ -1593,14 +1595,12 @@ fn continues_chunk(
     {
         *synthetic_space = true;
     }
+    if std::env::var_os("TORCULAR_DEBUG_RUN").is_some() {
+        eprintln!(
+            "continue? axis={axis:?} gap={gap} adv_y={advance_y} size_h={size_h} height={height} synth={synthetic_spaces} ws_before={ws_before}"
+        );
+    }
     gap <= (0.6 * size_h) as Coord
-}
-
-fn follows_advance(run: &TextRun, origin: Point) -> bool {
-    let tolerance = ((run.font_size as f64) * 0.2).abs().max(1_000.0) as Coord;
-    let expected_x = run.origin.x + run.advance.x;
-    let expected_y = run.origin.y + run.advance.y;
-    (origin.x - expected_x).abs() <= tolerance && (origin.y - expected_y).abs() <= tolerance
 }
 
 /// Magnitude of a matrix column; `hypot(a, 0)` is exactly `|a|`.
@@ -2136,6 +2136,7 @@ mod tests {
         let advance = 7 * MICRO_POINTS_PER_POINT;
         let mut glyph = glyph(text, x, y);
         glyph.advance = Point::new(0, -advance);
+        glyph.pen = Point::new(0, -advance);
         glyph.vertical = true;
         glyph.bbox_tight = Rect::new(
             x - 2 * MICRO_POINTS_PER_POINT,
