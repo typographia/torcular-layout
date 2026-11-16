@@ -1,11 +1,15 @@
 //! pdfcraft's Flow reading order: segments, blocks, then columns.
 //!
-//! Ported from `pdfcraft/crates/render/src/text/layout.rs` (pinned reference).
+//! pdfcraft is a **behavioural** reference, not a normative one.  It was
+//! produced by an AI agent and may contain thresholds fitted to its own
+//! fixtures, so the numeric windows below are compatibility values: they
+//! reproduce pdfcraft's observable ordering, not rules derived from the PDF
+//! specification or from pdfium/pdf.js.  The normative extraction modes stay
+//! `--order pdfium` and the pdf.js chunk output; Flow is the third, optional
+//! order.
+//!
 //! pdfcraft lays glyphs out in view space (y down); Torcular passes the same
-//! boxes after converting its user-space tight bboxes to points.  The
-//! collision/curve machinery that pdfcraft uses for glyph placement is not
-//! needed for the common horizontal flow and is left out; segment, block and
-//! column construction follows the reference.
+//! boxes after converting its user-space tight bboxes to points.
 
 use std::collections::HashMap;
 
@@ -90,7 +94,8 @@ impl Seg {
 }
 
 /// Whether `(script_bbox, script_h)` is a superscript or subscript on
-/// `(host_bbox, host_h)`.  Ported verbatim from pdfcraft.
+/// `(host_bbox, host_h)`.  Matches pdfcraft's script test; its thresholds are
+/// compatibility values, not a normative rule.
 fn is_script_on(host_bbox: &[f32; 4], host_h: f32, script_bbox: &[f32; 4], script_h: f32) -> bool {
     let host_cy = (host_bbox[1] + host_bbox[3]) / 2.0;
     let script_cy = (script_bbox[1] + script_bbox[3]) / 2.0;
@@ -153,6 +158,11 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
+// The frame, curve-unroll and redraw passes below implement pdfcraft's
+// behaviour for rotated and curved runs.  Their thresholds (the 0.15
+// direction split, the 2/3/0.5 along-across windows, the 0.15 collinearity
+// cut and the redraw tolerances) are compatibility constants, not normative
+// rules; pdfium and pdf.js have no equivalent grouping step.
 const REDRAW_CANDIDATES: usize = 32;
 const REDRAW_POSITION_TOLERANCE: f32 = 0.2;
 const REDRAW_PREFIX_GLYPHS: usize = 3;
@@ -825,7 +835,7 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
 }
 
 /// Place one segment's glyphs in visual order, keeping colliding runs whole.
-/// This is pdfcraft's `place_glyphs` / `collide` with the same sweep budget
+/// This mirrors pdfcraft's `place_glyphs` / `collide` with the same sweep budget
 /// and collision tolerance.
 fn place_glyphs(seg: &Seg, glyphs: &[&FlowGlyph]) -> (Vec<usize>, Vec<usize>) {
     let height = |index: usize| (glyphs[index].rect[3] - glyphs[index].rect[1]).max(0.1);
