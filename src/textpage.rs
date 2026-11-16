@@ -192,6 +192,24 @@ fn line_decision(
             LineDecision::NewLine
         };
     }
+    // A horizontal line also ends when the two text-object rects no longer
+    // overlap vertically (`EndHorizontalLine`, cpdf_textpage.cpp:251-260).
+    // This is checked before the baseline thresholds, so a tall glyph on the
+    // previous object ends the line even when the jump is inside the 3T
+    // window.  Rects shorter than 4.5 points are ignored there.
+    let last_top = last.origin.y + last.band_top;
+    let last_bottom = last.origin.y + last.band_bottom;
+    let run_top = run.origin.y + run.band_top;
+    let run_bottom = run.origin.y + run.band_bottom;
+    let last_height = (last_top - last_bottom).abs();
+    let run_height = (run_top - run_bottom).abs();
+    if last_height > 4_500 && run_height > 4_500 {
+        let top = run_top.min(last_top);
+        let bottom = run_bottom.max(last_bottom);
+        if bottom >= top {
+            return LineDecision::NewLine;
+        }
+    }
     let delta = run.origin.y - last.origin.y;
     let gap = delta.abs();
     let row_threshold = first_width.max(last_width) / 2;
@@ -207,10 +225,6 @@ fn line_decision(
     }
     // Suppress the break when either text-object rect contains the other
     // object's position: re.Contains(this_pos) or re2.Contains(prev_pos).
-    let last_top = last.origin.y + last.band_top;
-    let last_bottom = last.origin.y + last.band_bottom;
-    let run_top = run.origin.y + run.band_top;
-    let run_bottom = run.origin.y + run.band_bottom;
     let prev_contains = run.origin.y >= last_bottom && run.origin.y <= last_top;
     let this_contains = last.origin.y >= run_bottom && last.origin.y <= run_top;
     if last.glyph_count() > 1
@@ -451,6 +465,27 @@ mod tests {
         assert_eq!(text.lines.len(), 2);
         assert_eq!(text.lines[0].text, "B");
         assert_eq!(text.lines[1].text, "A");
+    }
+
+    #[test]
+    fn non_overlapping_object_rects_end_the_line() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        // A raised fullwidth punctuation object: short rect above the
+        // baseline, wide advance.  The next object is 18pt lower, inside the
+        // 3T window, but the two object rects do not overlap vertically, so
+        // pdfium's EndHorizontalLine ends the line.
+        let mut colon = glyph('\u{ff1a}', 100 * m, 100 * m, 6);
+        colon.advance = Point::new(30 * m, 0);
+        colon.bbox_tight = Rect::new(100 * m, 100 * m + m / 2, 130 * m, 100 * m + 11 * m / 2);
+        colon.text_object = 1;
+        let mut next = glyph('B', 100 * m, 82 * m, 6);
+        next.text_object = 2;
+        page.set_glyphs(vec![colon, next]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 2);
+        assert_eq!(text.lines[0].text, "\u{ff1a}");
+        assert_eq!(text.lines[1].text, "B");
     }
 
     #[test]
