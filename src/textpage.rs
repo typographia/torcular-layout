@@ -66,8 +66,11 @@ impl LayoutPage {
         }
         let table = self.table();
         let mut runs = build_runs(&table, &self.fonts, false, true);
+        // pdfium computes the page's writing direction from every text object
+        // before duplicate suppression, so do the same before filtering runs.
+        let page_mode = page_textline_direction(&runs, &table, &self.page_box);
         drop_same_text_objects(&mut runs, &table);
-        let lines = order_runs(&runs, &table);
+        let lines = order_runs(&runs, &table, page_mode);
         let mut lines: Vec<TextLine> = lines
             .into_iter()
             .filter_map(|line| finish_line(&runs, &table, line))
@@ -315,7 +318,8 @@ impl LayoutPage {
     /// boxes.  Used by structure-order extraction per marked-content item.
     pub fn text_lines_for_runs(&self, runs: &[TextRun]) -> TextPage {
         let table = self.table();
-        let lines = order_runs(runs, &table);
+        let page_mode = page_textline_direction(runs, &table, &self.page_box);
+        let lines = order_runs(runs, &table, page_mode);
         let mut lines: Vec<TextLine> = lines
             .into_iter()
             .filter_map(|line| finish_line(runs, &table, line))
@@ -448,12 +452,188 @@ fn same_text_unit(
     dx as f64 <= 0.9 * last_width as f64 && dy as f64 <= max_pre_size as f64 / 8.0
 }
 
-fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLine> {
+/// pdfium's `TextOrientation`: the page-level textline direction, one text
+/// object's writing mode, or an object whose chars do not move
+/// (`kUnknown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritingMode {
+    Horizontal,
+    Vertical,
+    Unknown,
+}
+
+fn mask_percent_filled(mask: &[bool], start: i32, end: i32) -> f64 {
+    if start >= end {
+        return 0.0;
+    }
+    let filled = mask[start as usize..end as usize]
+        .iter()
+        .filter(|value| **value)
+        .count();
+    filled as f64 / (end - start) as f64
+}
+
+/// pdfium's text-object rect for direction and line decisions: the glyph
+/// advance spans x, while y comes from the font-metric band
+/// (`GetCharBBox`), not from the ascent/descent box stored on the glyph.
+fn text_object_rect(unit: &[TextRun], table: &crate::GlyphTable<'_>) -> Rect {
+    let mut left = Coord::MAX;
+    let mut right = Coord::MIN;
+    let mut bottom = Coord::MAX;
+    let mut top = Coord::MIN;
+    for run in unit {
+        for index in 0..run.glyph_count() {
+            let glyph = run.glyph_at(index);
+            let origin = table.origin(glyph);
+            let advance = table.advance(glyph);
+            let bbox = table.bbox_tight(glyph);
+            left = left.min(bbox.left.min(origin.x.min(origin.x + advance.x)));
+            right = right.max(bbox.right.max(origin.x.max(origin.x + advance.x)));
+            let style = table.style(glyph);
+            bottom = bottom.min(origin.y + style.band_bottom);
+            top = top.max(origin.y + style.band_top);
+        }
+    }
+    Rect::new(left, bottom, right, top)
+}
+
+/// pdfium's `FindTextlineFlowOrientation`: decide the page's dominant
+/// writing direction from every text object's rect.  Horizontal and vertical
+/// extents are measured on integer point masks; a page whose text is shorter
+/// than two line heights in one axis is that axis's direction, otherwise the
+/// fill ratio decides.
+fn page_textline_direction(
+    runs: &[TextRun],
+    table: &crate::GlyphTable<'_>,
+    page_box: &crate::PageBox,
+) -> WritingMode {
+    let micro = crate::MICRO_POINTS_PER_POINT as f64;
+    let page_width = (page_box.crop.width().abs() as f64 / micro) as i32;
+    let page_height = (page_box.crop.height().abs() as f64 / micro) as i32;
+    if page_width <= 0 || page_height <= 0 {
+        return WritingMode::Unknown;
+    }
+    let mut horizontal_mask = vec![false; page_width as usize];
+    let mut vertical_mask = vec![false; page_height as usize];
+    let mut line_height = 0.0f64;
+    let mut start_h = page_width;
+    let mut end_h = 0;
+    let mut start_v = page_height;
+    let mut end_v = 0;
+    let mut index = 0usize;
+    while index < runs.len() {
+        let show = runs[index].show_object;
+        let start = index;
+        index += 1;
+        while index < runs.len() && runs[index].show_object == show {
+            index += 1;
+        }
+        let bbox = text_object_rect(&runs[start..index], table);
+        let left = bbox.left as f64 / micro;
+        let right = bbox.right as f64 / micro;
+        let bottom = bbox.bottom as f64 / micro;
+        let top = bbox.top as f64 / micro;
+        if !(left.is_finite() && right.is_finite() && bottom.is_finite() && top.is_finite()) {
+            continue;
+        }
+        let min_h = left.clamp(0.0, page_width as f64) as i32;
+        let max_h = right.clamp(0.0, page_width as f64) as i32;
+        let min_v = bottom.clamp(0.0, page_height as f64) as i32;
+        let max_v = top.clamp(0.0, page_height as f64) as i32;
+        if min_h >= max_h || min_v >= max_v {
+            continue;
+        }
+        for value in &mut horizontal_mask[min_h as usize..max_h as usize] {
+            *value = true;
+        }
+        for value in &mut vertical_mask[min_v as usize..max_v as usize] {
+            *value = true;
+        }
+        start_h = start_h.min(min_h);
+        end_h = end_h.max(max_h);
+        start_v = start_v.min(min_v);
+        end_v = end_v.max(max_v);
+        if line_height <= 0.0 {
+            line_height = (top - bottom).abs();
+        }
+    }
+    let double_line_height = 2.0 * line_height;
+    if ((end_v - start_v) as f64) < double_line_height {
+        return WritingMode::Horizontal;
+    }
+    if ((end_h - start_h) as f64) < double_line_height {
+        return WritingMode::Vertical;
+    }
+    let sum_h = mask_percent_filled(&horizontal_mask, start_h, end_h);
+    if sum_h > 0.8 {
+        return WritingMode::Horizontal;
+    }
+    let sum_v = mask_percent_filled(&vertical_mask, start_v, end_v);
+    if sum_h > sum_v {
+        WritingMode::Horizontal
+    } else if sum_h < sum_v {
+        WritingMode::Vertical
+    } else {
+        WritingMode::Unknown
+    }
+}
+
+/// pdfium's `GetTextObjectWritingMode`: a one-character object inherits the
+/// page direction; longer objects use the direction between their first and
+/// last item, with the 0.0872 normalized-component threshold.
+fn object_writing_mode(
+    unit: &[TextRun],
+    table: &crate::GlyphTable<'_>,
+    page_mode: WritingMode,
+) -> WritingMode {
+    let glyph_count: usize = unit.iter().map(TextRun::glyph_count).sum();
+    if glyph_count <= 1 {
+        return page_mode;
+    }
+    let Some(last_run) = unit.last() else {
+        return page_mode;
+    };
+    let first = table.origin(unit[0].glyph_at(0));
+    let last_index = last_run.glyph_count().saturating_sub(1);
+    let last = table.origin(last_run.glyph_at(last_index));
+    // pdfium compares transformed item origins with a 1e-4 pt epsilon.
+    const EPSILON: f64 = 100.0;
+    let dx = (last.x - first.x).abs() as f64;
+    let dy = (last.y - first.y).abs() as f64;
+    // 1e-4 pt, in micro-points.
+    if dx <= EPSILON && dy <= EPSILON {
+        return WritingMode::Unknown;
+    }
+    let length = dx.hypot(dy);
+    let (vx, vy) = (dx / length, dy / length);
+    const THRESHOLD: f64 = 0.0872;
+    let under_threshold = vx <= THRESHOLD;
+    if vy <= THRESHOLD {
+        if under_threshold {
+            page_mode
+        } else {
+            WritingMode::Horizontal
+        }
+    } else if under_threshold {
+        WritingMode::Vertical
+    } else {
+        page_mode
+    }
+}
+
+fn order_runs(
+    runs: &[TextRun],
+    table: &crate::GlyphTable<'_>,
+    page_mode: WritingMode,
+) -> Vec<PendingLine> {
     let run_boxes: Vec<Rect> = runs.iter().map(|run| run_bbox(run, table)).collect();
     let mut lines: Vec<PendingLine> = Vec::new();
     let mut current: Option<PendingLine> = None;
 
     let mut start = 0usize;
+    // pdfium falls back to the previous object's mode when this object has no
+    // measurable direction.
+    let mut previous_mode = page_mode;
     while start < runs.len() {
         // pdfium's line decisions compare CPDF_TextObjects, which are show
         // operators: all segments of one `TJ` array stay on one line even when
@@ -466,6 +646,11 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
         }
         let unit = &runs[start..end];
         let first = &unit[0];
+        let mode = match object_writing_mode(unit, table, page_mode) {
+            WritingMode::Unknown => previous_mode,
+            mode => mode,
+        };
+        previous_mode = mode;
 
         match &mut current {
             None => {
@@ -482,8 +667,7 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                 // pdfium decides a vertical break against the previous object
                 // in x/y reading order and the accumulated line rect, not the
                 // last painted object.
-                let vertical_position = first
-                    .vertical
+                let vertical_position = (mode == WritingMode::Vertical)
                     .then(|| insertion_position(first, &line.runs, runs));
                 let last_index = vertical_position
                     .and_then(|position| position.checked_sub(1))
@@ -508,6 +692,7 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                     run_boxes[start],
                     run_boxes[last_index],
                     line_bbox,
+                    mode,
                 );
                 if decision == LineDecision::NewLine {
                     lines.push(current.take().expect("checked above"));
@@ -571,11 +756,9 @@ fn line_decision(
     run_box: Rect,
     last_box: Rect,
     line_box: Rect,
+    mode: WritingMode,
 ) -> LineDecision {
-    if run.orientation != last.orientation {
-        return LineDecision::NewLine;
-    }
-    if run.vertical {
+    if mode == WritingMode::Vertical {
         // pdfium `EndVerticalLine`: a column ends when the new object no
         // longer overlaps the current line's accumulated rect horizontally.
         // Rects narrower than a tenth of the font size do not trigger it.
@@ -591,6 +774,11 @@ fn line_decision(
         } else {
             LineDecision::SameRow
         };
+    }
+    if mode == WritingMode::Unknown {
+        // Neither `EndHorizontalLine` nor `EndVerticalLine` runs; pdfium only
+        // adds spaces and leaves the object in the page-order list.
+        return LineDecision::SameRow;
     }
     // A horizontal line also ends when the two text-object rects no longer
     // overlap vertically (`EndHorizontalLine`, cpdf_textpage.cpp:251-260).
@@ -713,7 +901,7 @@ fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
 /// the gap against a threshold derived from the endpoint glyph widths; the
 /// same rule decides whether a word space enters the text page.
 fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<'_>) -> bool {
-    if previous.vertical || run.vertical || previous.glyph_count() == 0 || run.glyph_count() == 0 {
+    if previous.glyph_count() == 0 || run.glyph_count() == 0 {
         return false;
     }
     // `ProcessInsertObject` returns kNone when the current char or the last
@@ -746,24 +934,46 @@ fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<
     {
         return false;
     }
-    // The text-object axis maps local x to page space.  pdfium's `pos` is the
-    // new object's position in the previous object's text matrix.
-    let axis = previous_style.axis();
+    // The text-object axis maps text-space x to page space.  pdfium's `pos` is
+    // the new object's position in the previous object's text matrix, measured
+    // from the object position rather than the first item's shifted glyph
+    // origin (vertical metrics offset every item by `Item::origin_`).
+    let axis = previous_style.text_axis();
     let project =
         |x: i64, y: i64| -> f64 { (x as f64 * axis.0 + y as f64 * axis.1) / previous_scale };
+    let object_origin = |index: usize| {
+        let origin = table.origin(index);
+        let shift = table.shift(index);
+        (origin.x - shift.x, origin.y - shift.y)
+    };
+    let previous_object = object_origin(previous.glyph_at(0));
+    let run_object = object_origin(run_first);
     let pos_x = project(
-        run.origin.x - previous.origin.x,
-        run.origin.y - previous.origin.y,
+        run_object.0 - previous_object.0,
+        run_object.1 - previous_object.1,
     );
+    // The last item keeps its vertical-metrics shift: pdfium's `last_pos` is
+    // the item origin in the previous object's text space, while `pos` is the
+    // new object's unshifted position.
     let last_origin = table.origin(previous_last);
     let last_pos = project(
-        last_origin.x - previous.origin.x,
-        last_origin.y - previous.origin.y,
+        last_origin.x - previous_object.0,
+        last_origin.y - previous_object.1,
     );
     let last_advance = table.advance(previous_last);
     let run_advance = table.advance(run_first);
-    let last_width = project(last_advance.x, last_advance.y).abs();
-    let this_width = project(run_advance.x, run_advance.y).abs();
+    // pdfium's `GenerateSpace` uses the horizontal char width for both
+    // writing modes; a vertical glyph's advance is the vertical width, which
+    // is the same `W2/1000` scale and equal in the common full-width case.
+    let width = |advance: (Coord, Coord), vertical: bool| -> f64 {
+        if vertical {
+            (advance.0 as f64).hypot(advance.1 as f64) / previous_scale
+        } else {
+            project(advance.0, advance.1).abs()
+        }
+    };
+    let last_width = width((last_advance.x, last_advance.y), previous_style.vertical);
+    let this_width = width((run_advance.x, run_advance.y), run_style.vertical);
     // Font-unit widths, as pdfium's `GetCharWidth` returns them.
     let n_last_width = last_width * 1000.0 / previous_size;
     let n_this_width = this_width * 1000.0 / previous_size;
@@ -876,6 +1086,7 @@ mod tests {
             origin: Point::new(x, y),
             advance: Point::new(advance, 0),
             pen: Point::new(advance, 0),
+            shift: Point::ZERO,
             trm: [size * m, 0, 0, size * m],
             bbox_tight: Rect::new(x, y - 2 * m, x + advance, y + size * m),
             dir: TextDirection::Ltr,
@@ -903,18 +1114,47 @@ mod tests {
     }
 
     #[test]
-    fn rows_split_on_a_normal_leading_jump() {
+    fn single_char_objects_inherit_the_page_direction() {
         let m = MICRO_POINTS_PER_POINT;
         let mut page = LayoutPage::new(1, PageBox::default());
+        // The text only spans 5pt horizontally, so
+        // FindTextlineFlowOrientation returns vertical for the page.  A
+        // one-character object inherits that direction, and EndVerticalLine
+        // sees two objects in the same column: no line break.
         let mut first = glyph('A', 10 * m, 100 * m, 10);
         first.text_object = 1;
         let mut second = glyph('B', 10 * m, 80 * m, 10);
         second.text_object = 2;
         page.set_glyphs(vec![first, second]);
         let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AB");
+    }
+
+    #[test]
+    fn rows_split_on_a_normal_leading_jump() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        // Two-character objects measure their own direction (horizontal) and
+        // the 20pt baseline jump clears EndHorizontalLine.
+        let mut glyphs = vec![
+            glyph('A', 10 * m, 100 * m, 10),
+            glyph('A', 15 * m, 100 * m, 10),
+        ];
+        glyphs[0].text_object = 1;
+        glyphs[1].text_object = 1;
+        let mut second = vec![
+            glyph('B', 10 * m, 80 * m, 10),
+            glyph('B', 15 * m, 80 * m, 10),
+        ];
+        second[0].text_object = 2;
+        second[1].text_object = 2;
+        glyphs.extend(second);
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 2);
-        assert_eq!(text.lines[0].text, "A");
-        assert_eq!(text.lines[1].text, "B");
+        assert_eq!(text.lines[0].text, "AA");
+        assert_eq!(text.lines[1].text, "BB");
     }
 
     #[test]
@@ -1091,6 +1331,7 @@ mod tests {
             origin: Point::new(x * m, y * m),
             advance: Point::new(0, -size * m),
             pen: Point::new(0, -size * m),
+            shift: Point::ZERO,
             trm: [0, size * m, size * m, 0],
             bbox_tight: Rect::new(left * m, (y - size) * m, right * m, y * m),
             dir: TextDirection::Ltr,
@@ -1110,6 +1351,87 @@ mod tests {
         page.set_glyphs(vec![first, second]);
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AB");
+    }
+
+    /// A vertical font shown with a horizontal text matrix, as the ch_7
+    /// Identity-V fixtures do: the glyph advances down page y while the text
+    /// matrix axis stays page x.
+    fn horizontal_matrix_vertical_glyph(text: char, x: i64, y: i64, size: i64) -> Glyph {
+        let m = MICRO_POINTS_PER_POINT;
+        Glyph {
+            text: GlyphText::char(text),
+            text_object: 1,
+            mcid: crate::NO_MCID,
+            font: 0,
+            font_size: size * m,
+            tfs: size * m,
+            origin: Point::new(x * m, y * m),
+            advance: Point::new(0, -size * m),
+            pen: Point::new(0, -size * m),
+            shift: Point::ZERO,
+            trm: [size * m, 0, 0, size * m],
+            bbox_tight: Rect::new(x * m, (y - size) * m, (x + size) * m, y * m),
+            dir: TextDirection::Ltr,
+            vertical: true,
+            rise: 0,
+            flags: GlyphFlags::default(),
+        }
+    }
+
+    #[test]
+    fn vertical_font_with_horizontal_matrix_spaces_after_an_x_gap() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = horizontal_matrix_vertical_glyph('A', 10, 100, 10);
+        first.text_object = 1;
+        let mut second = horizontal_matrix_vertical_glyph('B', 30, 100, 10);
+        second.text_object = 2;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "A B");
+    }
+
+    #[test]
+    fn vertical_font_with_horizontal_matrix_keeps_the_column() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = horizontal_matrix_vertical_glyph('A', 10, 100, 10);
+        first.text_object = 1;
+        let mut second = horizontal_matrix_vertical_glyph('B', 10, 80, 10);
+        second.text_object = 2;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AB");
+    }
+
+    #[test]
+    fn vertical_shift_keeps_the_pdfium_space_boundary() {
+        let m = MICRO_POINTS_PER_POINT;
+        // Identity-V with a 10pt em: `Item::origin_.x` sits half an em left
+        // of the text position, so the space threshold falls at 0.9 em, not
+        // at 1 em as the unshifted glyph positions alone would suggest.
+        let mut first = horizontal_matrix_vertical_glyph('A', 10, 100, 10);
+        first.shift = Point::new(-5 * m, 0);
+        first.text_object = 1;
+        let mut second = horizontal_matrix_vertical_glyph('B', 19, 100, 10);
+        second.shift = Point::new(-5 * m, 0);
+        second.text_object = 2;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "A B");
+
+        let mut first = horizontal_matrix_vertical_glyph('A', 10, 100, 10);
+        first.shift = Point::new(-5 * m, 0);
+        first.text_object = 1;
+        let mut second = horizontal_matrix_vertical_glyph('B', 15, 100, 10);
+        second.shift = Point::new(-5 * m, 0);
+        second.text_object = 2;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
         assert_eq!(text.lines[0].text, "AB");
     }
 

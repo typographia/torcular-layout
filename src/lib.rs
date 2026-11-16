@@ -329,6 +329,22 @@ impl GlyphStyle {
         )
     }
 
+    /// The text-space x axis in page space: the direction pdfium's
+    /// `GenerateSpace` projects a text object's position on.  Unlike
+    /// [`Self::axis`], this always follows the text matrix, so a vertical
+    /// font set with a horizontal matrix still advances along page x.
+    #[inline]
+    pub fn text_axis(&self) -> (f64, f64) {
+        let a = self.trm[0] as f64;
+        let b = self.trm[1] as f64;
+        let length = a.hypot(b);
+        if length > f64::EPSILON && length.is_finite() {
+            (a / length, b / length)
+        } else {
+            (1.0, 0.0)
+        }
+    }
+
     pub fn mcid(&self) -> Option<u32> {
         (self.mcid != NO_MCID).then(|| self.mcid - 1)
     }
@@ -349,6 +365,9 @@ pub struct GlyphCompact {
     pub advance: [Coord; 2],
     /// Pen minus advance.
     pub pen_delta: [Coord; 2],
+    /// Glyph-origin shift applied by vertical metrics (pdfium's
+    /// `Item::origin_` offset), in micro-points.  Zero for horizontal text.
+    pub shift: [Coord; 2],
     /// Index into `LayoutPage::styles`.
     pub style: u32,
     pub dir: TextDirection,
@@ -450,6 +469,13 @@ impl<'a> GlyphTable<'a> {
         Point::new(advance.x + delta[0], advance.y + delta[1])
     }
 
+    /// pdfium's vertical-origin shift for this glyph, in user space.
+    #[inline]
+    pub fn shift(&self, index: usize) -> Point {
+        let shift = self.glyphs[index].shift;
+        Point::new(shift[0], shift[1])
+    }
+
     #[inline]
     pub fn bbox_tight(&self, index: usize) -> Rect {
         self.bboxes[index]
@@ -479,6 +505,9 @@ pub struct Glyph {
     pub advance: Point,
     pub tfs: Coord,
     pub pen: Point,
+    /// Glyph-origin shift from vertical metrics, in user space.  Zero for
+    /// horizontal text; see [`GlyphCompact::shift`].
+    pub shift: Point,
     pub trm: [Coord; 4],
     pub bbox_tight: Rect,
     pub dir: TextDirection,
@@ -1084,6 +1113,7 @@ impl LayoutPage {
                 origin,
                 advance,
                 pen_delta,
+                shift: [glyph.shift.x, glyph.shift.y],
                 style: style_id,
                 dir: glyph.dir,
                 flags: glyph.flags,
@@ -2058,6 +2088,7 @@ mod tests {
             origin: Point::new(x, y),
             advance: Point::new(advance, 0),
             pen: Point::new(advance, 0),
+            shift: Point::ZERO,
             rise: 0,
             trm: [
                 12 * MICRO_POINTS_PER_POINT,
@@ -2483,6 +2514,7 @@ mod gutter_split_tests {
                 origin: Point::new(x, y),
                 advance: Point::new(10 * m, 0),
                 pen: Point::new(10 * m, 0),
+                shift: Point::ZERO,
                 rise: 0,
                 trm: [12 * m, 0, 0, 12 * m],
                 bbox_tight: Rect::new(x, y - 2 * m, x + 10 * m, y + 8 * m),
