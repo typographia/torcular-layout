@@ -80,6 +80,7 @@ impl LayoutPage {
             glyphs.push(crate::flow::FlowGlyph {
                 text: self.text(table.text(index)),
                 rect: crate::flow::view_rect(table.bbox_tight(index)),
+                run: table.style(index).show_object,
             });
         }
         let mut lines = Vec::new();

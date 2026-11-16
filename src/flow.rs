@@ -14,6 +14,9 @@ use std::collections::HashMap;
 pub(crate) struct FlowGlyph {
     pub text: String,
     pub rect: [f32; 4],
+    /// Show-operator identity; glyphs of one run are placed as a unit when
+    /// they collide with another run.
+    pub run: u32,
 }
 
 /// One emitted flow line: glyph indices into the input slice in reading order,
@@ -26,6 +29,7 @@ pub(crate) struct FlowLine {
 
 struct Seg {
     glyphs: Vec<usize>,
+    runs: Vec<Vec<usize>>,
     bbox: [f32; 4],
     h: f32,
 }
@@ -34,9 +38,22 @@ impl Seg {
     fn new(glyph: usize, bbox: [f32; 4], h: f32) -> Self {
         Self {
             glyphs: vec![glyph],
+            runs: vec![vec![glyph]],
             bbox,
             h,
         }
+    }
+
+    fn append(&mut self, glyph: usize, same_run: bool, bbox: &[f32; 4], h: f32) {
+        if same_run {
+            if let Some(run) = self.runs.last_mut() {
+                run.push(glyph);
+            }
+        } else {
+            self.runs.push(vec![glyph]);
+        }
+        self.glyphs.push(glyph);
+        self.extend_box(bbox, h);
     }
 
     fn cy(&self) -> f32 {
@@ -59,6 +76,7 @@ impl Seg {
     fn merge(&mut self, other: Seg) {
         self.extend_box(&other.bbox, other.h);
         self.glyphs.extend(other.glyphs);
+        self.runs.extend(other.runs);
     }
 }
 
@@ -130,6 +148,9 @@ const REDRAW_CANDIDATES: usize = 32;
 const REDRAW_POSITION_TOLERANCE: f32 = 0.2;
 const REDRAW_PREFIX_GLYPHS: usize = 3;
 const NONE: usize = usize::MAX;
+const RUN_COLLISION: f32 = 0.25;
+const RUN_OVERLAP_SPACE: f32 = 0.5;
+const COLLIDE_PAIRS_PER_GLYPH: usize = 16;
 
 fn fingerprint(glyphs: &[&FlowGlyph], seg: &Seg) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -265,10 +286,14 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
                     .first()
                     .is_some_and(|&start| restarts_run(&filtered, start, i, furthest_progress))
             });
+        let same_run = segs.last().is_some_and(|seg| {
+            seg.glyphs
+                .last()
+                .is_some_and(|&previous| glyph_at(previous).run == glyph_at(i).run)
+        });
         if cont && !reset {
             if let Some(seg) = segs.last_mut() {
-                seg.glyphs.push(i);
-                seg.extend_box(&rect, hi);
+                seg.append(i, same_run, &rect, hi);
                 furthest_progress = furthest_progress
                     .max((rect[0] - run_start_x).abs())
                     .max((rect[2] - run_start_x).abs());
@@ -487,15 +512,7 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
     for b in block_order {
         for &si in &blocks[b].0 {
             let seg = &segs[si];
-            let mut placed = seg.glyphs.clone();
-            // pdfcraft places a normal line's glyphs by x.  Runs that collide
-            // are handled by pdfcraft's union-find; the duplicate filter above
-            // removes the common shadow-copy case.
-            placed.sort_by(|a, b| {
-                glyph_at(*a).rect[0]
-                    .total_cmp(&glyph_at(*b).rect[0])
-                    .then_with(|| a.cmp(b))
-            });
+            let (mut placed, breaks) = place_glyphs(seg, &filtered);
             let h = seg.h;
             let mut gaps: Vec<f32> = placed
                 .windows(2)
@@ -542,7 +559,8 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
                 let tight_cluster = (p.text.chars().any(is_complex)
                     || c.text.chars().any(is_complex))
                     && gap < h * 0.6;
-                space_before[w + 1] = gap > threshold
+                let forced = breaks.binary_search(&placed[w + 1]).is_ok();
+                space_before[w + 1] = (gap > threshold || forced)
                     && !cjk
                     && !tight_cluster
                     && !p.text.trim().is_empty()
@@ -564,6 +582,194 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
         }
     }
     lines
+}
+
+/// Place one segment's glyphs in visual order, keeping colliding runs whole.
+/// This is pdfcraft's `place_glyphs` / `collide` with the same sweep budget
+/// and collision tolerance.
+fn place_glyphs(seg: &Seg, glyphs: &[&FlowGlyph]) -> (Vec<usize>, Vec<usize>) {
+    let height = |index: usize| (glyphs[index].rect[3] - glyphs[index].rect[1]).max(0.1);
+    let zero_width =
+        |index: usize| glyphs[index].rect[2] - glyphs[index].rect[0] <= 0.05 * height(index);
+    let mut text_runs: Vec<&Vec<usize>> = Vec::new();
+    let mut marks: Vec<usize> = Vec::new();
+    for run in &seg.runs {
+        if run.iter().all(|&index| zero_width(index)) {
+            marks.extend(run.iter().copied());
+        } else {
+            text_runs.push(run);
+        }
+    }
+    let mut placed = Vec::with_capacity(seg.glyphs.len());
+    let mut breaks = Vec::new();
+    if text_runs.len() <= 1 {
+        for run in &text_runs {
+            placed.extend(run.iter().copied());
+        }
+        placed.sort_by(|a, b| {
+            glyphs[*a].rect[0]
+                .total_cmp(&glyphs[*b].rect[0])
+                .then_with(|| a.cmp(b))
+        });
+    } else {
+        collide(glyphs, &text_runs, seg.h, &mut placed, &mut breaks);
+    }
+    // A zero-width mark goes next to the glyph it starts at.
+    marks.sort_by(|a, b| glyphs[*a].rect[0].total_cmp(&glyphs[*b].rect[0]));
+    if !marks.is_empty() {
+        let mut merged = Vec::with_capacity(placed.len() + marks.len());
+        let mut next = 0;
+        for mark in marks {
+            while next < placed.len() && glyphs[placed[next]].rect[0] <= glyphs[mark].rect[0] {
+                merged.push(placed[next]);
+                next += 1;
+            }
+            merged.push(mark);
+        }
+        merged.extend_from_slice(&placed[next..]);
+        placed = merged;
+    }
+    (placed, breaks)
+}
+
+fn union_find(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+fn collide(
+    glyphs: &[&FlowGlyph],
+    runs: &[&Vec<usize>],
+    h: f32,
+    placed: &mut Vec<usize>,
+    breaks: &mut Vec<usize>,
+) {
+    let height = |index: usize| (glyphs[index].rect[3] - glyphs[index].rect[1]).max(0.1);
+    let mut owner: Vec<(usize, usize)> =
+        Vec::with_capacity(runs.iter().map(|run| run.len()).sum::<usize>());
+    for (run_index, run) in runs.iter().enumerate() {
+        owner.extend(run.iter().map(|&glyph| (glyph, run_index)));
+    }
+    owner.sort_by(|a, b| {
+        glyphs[a.0].rect[0]
+            .total_cmp(&glyphs[b.0].rect[0])
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut parent: Vec<usize> = (0..runs.len()).collect();
+    let mut budget = COLLIDE_PAIRS_PER_GLYPH.saturating_mul(owner.len());
+    let mut collided = false;
+    let mut dense = false;
+    'sweep: for a in 0..owner.len() {
+        let (i, ri) = owner[a];
+        let right = glyphs[i].rect[2];
+        let hi = height(i);
+        for b in a + 1..owner.len() {
+            let (j, rj) = owner[b];
+            if glyphs[j].rect[0] >= right {
+                break;
+            }
+            if budget == 0 {
+                dense = true;
+                break 'sweep;
+            }
+            budget -= 1;
+            let ra = union_find(&mut parent, ri);
+            let rb = union_find(&mut parent, rj);
+            let hj = height(j);
+            let script = is_script_on(&glyphs[i].rect, hi, &glyphs[j].rect, hj)
+                || is_script_on(&glyphs[j].rect, hj, &glyphs[i].rect, hi);
+            let overlap = right.min(glyphs[j].rect[2]) - glyphs[j].rect[0];
+            if ra != rb && !script && overlap > RUN_COLLISION * hi.min(hj) {
+                parent[ra] = rb;
+                collided = true;
+            }
+        }
+    }
+    if dense {
+        parent.iter_mut().for_each(|root| *root = 0);
+        collided = true;
+    }
+    if !collided {
+        placed.extend(owner.iter().map(|&(glyph, _)| glyph));
+        return;
+    }
+    let mut head = vec![NONE; runs.len()];
+    let mut next = vec![NONE; runs.len()];
+    for run in 0..runs.len() {
+        let root = union_find(&mut parent, run);
+        next[run] = head[root];
+        head[root] = run;
+    }
+    struct Unit {
+        left: f32,
+        first: usize,
+        glyphs: Vec<usize>,
+    }
+    let mut units: Vec<Unit> = Vec::new();
+    for root in 0..runs.len() {
+        if union_find(&mut parent, root) != root {
+            continue;
+        }
+        let head_run = head[root];
+        if next[head_run] == NONE {
+            for &glyph in runs[head_run] {
+                units.push(Unit {
+                    left: glyphs[glyph].rect[0],
+                    first: glyph,
+                    glyphs: vec![glyph],
+                });
+            }
+            continue;
+        }
+        let mut rows: Vec<(f32, f32, usize, usize, Vec<usize>)> = Vec::new();
+        let mut member = head_run;
+        while member != NONE {
+            let run = runs[member];
+            let mut group = run.clone();
+            group.sort_by(|a, b| {
+                glyphs[*a].rect[0]
+                    .total_cmp(&glyphs[*b].rect[0])
+                    .then_with(|| a.cmp(b))
+            });
+            let left = group
+                .iter()
+                .map(|&index| glyphs[index].rect[0])
+                .fold(f32::INFINITY, f32::min);
+            let right = group
+                .iter()
+                .map(|&index| glyphs[index].rect[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            rows.push((left, right, run[0], group[0], group));
+            member = next[member];
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let mut flat = Vec::new();
+        let mut reach = f32::NEG_INFINITY;
+        for row in &rows {
+            if row.0 < reach - h * RUN_OVERLAP_SPACE {
+                breaks.push(row.3);
+            }
+            reach = reach.max(row.1);
+            flat.extend_from_slice(&row.4);
+        }
+        units.push(Unit {
+            left: rows.iter().map(|row| row.0).fold(f32::INFINITY, f32::min),
+            first: rows.iter().map(|row| row.2).min().unwrap_or(0),
+            glyphs: flat,
+        });
+    }
+    units.sort_by(|a, b| {
+        a.left
+            .total_cmp(&b.left)
+            .then_with(|| a.first.cmp(&b.first))
+    });
+    for unit in units {
+        placed.extend(unit.glyphs);
+    }
+    breaks.sort_unstable();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -736,6 +942,7 @@ mod tests {
         FlowGlyph {
             text: text.into(),
             rect: [x0, y0, x1, y1],
+            run: 0,
         }
     }
 
@@ -1016,6 +1223,32 @@ mod tests {
         word(&mut glyphs, "world", 10.0, 10.0, 6.0);
         word(&mut glyphs, "world", 10.0, 10.0, 6.0);
         assert_eq!(plain(&glyphs), "world");
+    }
+
+    #[test]
+    fn a_run_drawn_over_a_line_leaves_the_line_whole() {
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "Alpha beta gamma", 10.0, 10.0, 6.0);
+        let start = glyphs.len();
+        word(&mut glyphs, "XX", 70.0, 10.0, 6.0);
+        for glyph in &mut glyphs[start..] {
+            glyph.run = 1;
+        }
+        let text = plain(&glyphs);
+        assert!(text.contains("Alpha beta gamma"), "{text:?}");
+        assert!(text.contains("XX") && !text.contains('\n'), "{text:?}");
+    }
+
+    #[test]
+    fn runs_differing_only_in_glyph_boundaries_are_not_redraws() {
+        let mut glyphs = Vec::new();
+        glyphs.push(em_box("ab", 10.0, 10.0, 16.0, 20.0));
+        glyphs.push(em_box("c", 16.0, 10.0, 22.0, 20.0));
+        glyphs.push(em_box("Z", 200.0, 10.0, 206.0, 20.0));
+        glyphs.push(em_box("a", 10.0, 10.0, 16.0, 20.0));
+        glyphs.push(em_box("bc", 16.0, 10.0, 22.0, 20.0));
+        let lines = arrange(&glyphs);
+        assert_eq!(lines.iter().map(|line| line.glyphs.len()).sum::<usize>(), 5);
     }
 
     #[test]
