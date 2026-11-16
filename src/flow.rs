@@ -154,7 +154,8 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
     if kept.is_empty() {
         return Vec::new();
     }
-    let glyph_at = |index: usize| &glyphs[kept[index]];
+    let filtered: Vec<&FlowGlyph> = kept.iter().map(|&index| &glyphs[index]).collect();
+    let glyph_at = |index: usize| filtered[index];
     let height = |index: usize| (glyph_at(index).rect[3] - glyph_at(index).rect[1]).max(0.1);
     let cy = |index: usize| (glyph_at(index).rect[1] + glyph_at(index).rect[3]) / 2.0;
 
@@ -415,27 +416,14 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
                     && !p.text.trim().is_empty()
                     && !c.text.trim().is_empty();
             }
-            // Right-to-left glyphs are reversed within their run so the text
-            // comes out in logical order.  This mirrors pdfcraft's logical
-            // copy for the common case of one RTL run in the line.
+            // Right-to-left runs are reversed to logical order with
+            // pdfcraft's simplified bidi level pass; word gaps travel with
+            // the glyph to their right.
             if placed
                 .iter()
                 .any(|&index| glyph_at(index).text.chars().any(is_rtl))
             {
-                let mut start = 0;
-                while start < placed.len() {
-                    if !glyph_at(placed[start]).text.chars().any(is_rtl) {
-                        start += 1;
-                        continue;
-                    }
-                    let mut end = start + 1;
-                    while end < placed.len() && glyph_at(placed[end]).text.chars().any(is_rtl) {
-                        end += 1;
-                    }
-                    placed[start..end].reverse();
-                    space_before[start..end].reverse();
-                    start = end;
-                }
+                reverse_rtl(&filtered, &mut placed, &mut space_before);
             }
             lines.push(FlowLine {
                 glyphs: placed.iter().map(|&index| kept[index]).collect(),
@@ -444,6 +432,157 @@ pub(crate) fn arrange(glyphs: &[FlowGlyph]) -> Vec<FlowLine> {
         }
     }
     lines
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bidi {
+    L,
+    R,
+    Num,
+    N,
+}
+
+fn bidi_class(text: &str) -> Bidi {
+    if text.chars().any(|c| is_rtl(c) && !c.is_numeric()) {
+        Bidi::R
+    } else if text.chars().any(char::is_numeric) {
+        Bidi::Num
+    } else if text.chars().any(char::is_alphabetic) {
+        Bidi::L
+    } else {
+        Bidi::N
+    }
+}
+
+/// pdfcraft's visual-to-logical pass for a right-to-left line
+/// (`order.rs:reverse_rtl`).  `spaces[w]` is a word gap left of `idx[w]`.
+fn reverse_rtl(glyphs: &[&FlowGlyph], idx: &mut [usize], spaces: &mut [bool]) {
+    let mut items: Vec<(Option<usize>, Bidi)> = Vec::with_capacity(idx.len() * 2);
+    for (w, &i) in idx.iter().enumerate() {
+        if w > 0 && spaces.get(w).copied().unwrap_or(false) {
+            items.push((None, Bidi::N));
+        }
+        items.push((Some(i), bidi_class(&glyphs[i].text)));
+    }
+    let texts: Vec<&str> = items
+        .iter()
+        .map(|item| item.0.map_or("", |i| glyphs[i].text.as_str()))
+        .collect();
+    let text = |k: usize| texts.get(k).copied().unwrap_or("");
+    let count = |b: Bidi| items.iter().filter(|item| item.1 == b).count();
+    let para = if count(Bidi::R) > count(Bidi::L) {
+        Bidi::R
+    } else {
+        Bidi::L
+    };
+    let n = items.len();
+    // W4: a single separator between two digits belongs to the number.
+    for k in 1..n.saturating_sub(1) {
+        let sep = matches!(
+            text(k),
+            "." | "," | ":" | "/" | "+" | "-" | "\u{066B}" | "\u{066C}"
+        );
+        if sep && items[k - 1].1 == Bidi::Num && items[k + 1].1 == Bidi::Num {
+            items[k].1 = Bidi::Num;
+        }
+    }
+    // W5: terminators (percent, currency) next to a number belong to it.
+    let term = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| {
+                matches!(
+                    c,
+                    '%' | '‰'
+                        | '#'
+                        | '$'
+                        | '¢'..='¥'
+                        | '°'
+                        | '\u{066A}'
+                        | '\u{20A0}'..='\u{20CF}'
+                )
+            })
+    };
+    for k in 1..n {
+        if items[k].1 == Bidi::N && items[k - 1].1 == Bidi::Num && term(text(k)) {
+            items[k].1 = Bidi::Num;
+        }
+    }
+    for k in (0..n.saturating_sub(1)).rev() {
+        if items[k].1 == Bidi::N && items[k + 1].1 == Bidi::Num && term(text(k)) {
+            items[k].1 = Bidi::Num;
+        }
+    }
+    // W7: a number after left-to-right text is left-to-right.
+    let mut strong = para;
+    for item in &mut items {
+        match item.1 {
+            Bidi::L | Bidi::R => strong = item.1,
+            Bidi::Num if strong == Bidi::L => item.1 = Bidi::L,
+            _ => {}
+        }
+    }
+    // N1/N2: neutrals between same-direction text take it, else the paragraph's.
+    let dir = |b: Bidi| if b == Bidi::L { Bidi::L } else { Bidi::R };
+    let mut k = 0;
+    while k < n {
+        if items[k].1 != Bidi::N {
+            k += 1;
+            continue;
+        }
+        let mut e = k;
+        while e < n && items[e].1 == Bidi::N {
+            e += 1;
+        }
+        let before = if k == 0 { para } else { dir(items[k - 1].1) };
+        let after = if e == n { para } else { dir(items[e].1) };
+        let resolved = if before == after { before } else { para };
+        for item in &mut items[k..e] {
+            item.1 = resolved;
+        }
+        k = e;
+    }
+    // Levels (I1/I2), then L2: reverse every run at or above each level.
+    let rtl_para = para == Bidi::R;
+    let levels: Vec<u8> = items
+        .iter()
+        .map(|item| match item.1 {
+            Bidi::R => 1,
+            Bidi::Num => 2,
+            _ if rtl_para => 2,
+            _ => 0,
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    for level in (1..=levels.iter().copied().max().unwrap_or(0)).rev() {
+        let mut k = 0;
+        while k < n {
+            if levels[order[k]] < level {
+                k += 1;
+                continue;
+            }
+            let mut e = k;
+            while e < n && levels[order[e]] >= level {
+                e += 1;
+            }
+            order[k..e].reverse();
+            k = e;
+        }
+    }
+    let mut j = 0;
+    let mut gap = false;
+    for &o in &order {
+        match items[o].0 {
+            None => gap = true,
+            Some(i) => {
+                if let (Some(slot), Some(space)) = (idx.get_mut(j), spaces.get_mut(j)) {
+                    *slot = i;
+                    *space = gap && j > 0;
+                }
+                gap = false;
+                j += 1;
+            }
+        }
+    }
 }
 
 /// Convert a Torcular user-space bbox to pdfcraft's view-space points.
@@ -520,6 +659,223 @@ mod tests {
             glyphs.push(em_box(&ch.to_string(), x + 0.3, 10.0, x + 6.3, 20.0));
         }
         assert_eq!(plain(&glyphs), "Bold");
+    }
+
+    #[test]
+    fn condensed_double_letters_are_kept() {
+        for scale in [0.8, 0.65, 0.5] {
+            let mut glyphs = Vec::new();
+            let mut x = 10.0;
+            for (ch, advance) in [('A', 667.0), ('l', 222.0), ('l', 222.0), ('e', 556.0)] {
+                let width = advance / 100.0 * scale;
+                glyphs.push(em_box(&ch.to_string(), x, 10.0, x + width, 20.0));
+                x += width;
+            }
+            assert_eq!(plain(&glyphs), "Alle", "at {scale} horizontal scaling");
+            let bold: Vec<FlowGlyph> = glyphs
+                .iter()
+                .flat_map(|glyph| {
+                    let mut shifted = glyph.clone();
+                    shifted.rect[0] += 0.2;
+                    shifted.rect[2] += 0.2;
+                    [glyph.clone(), shifted]
+                })
+                .collect();
+            assert_eq!(
+                plain(&bold),
+                "Alle",
+                "fake bold at {scale} horizontal scaling"
+            );
+        }
+    }
+
+    #[test]
+    fn ocr_condensed_double_letters_are_kept() {
+        let advance = |ch: char| match ch {
+            'M' => 833.0,
+            'K' | 'B' => 667.0,
+            'W' => 944.0,
+            'I' | 't' | 'f' => 278.0,
+            'i' | 'l' => 222.0,
+            'm' => 833.0,
+            'r' => 333.0,
+            's' => 500.0,
+            _ => 556.0,
+        };
+        for scale in [0.2, 0.1, 0.05] {
+            for word in [
+                "Hallo",
+                "Mitte",
+                "Wille",
+                "Kommission",
+                "Illustration",
+                "still",
+                "Brunnen",
+                "Kaffee",
+            ] {
+                let mut glyphs = Vec::new();
+                let mut x = 10.0;
+                for ch in word.chars() {
+                    let width = advance(ch) / 100.0 * scale;
+                    glyphs.push(em_box(&ch.to_string(), x, 10.0, x + width, 20.0));
+                    x += width;
+                }
+                assert_eq!(plain(&glyphs), word, "at {scale} horizontal scaling");
+                let bold: Vec<FlowGlyph> = glyphs
+                    .iter()
+                    .flat_map(|glyph| [glyph.clone(), glyph.clone()])
+                    .collect();
+                assert_eq!(plain(&bold), word, "fake bold at {scale}");
+                let shifted: Vec<FlowGlyph> = glyphs
+                    .iter()
+                    .flat_map(|glyph| {
+                        let delta = (glyph.rect[2] - glyph.rect[0]) * 0.25;
+                        let mut copy = glyph.clone();
+                        copy.rect[0] += delta;
+                        copy.rect[2] += delta;
+                        [glyph.clone(), copy]
+                    })
+                    .collect();
+                assert_eq!(plain(&shifted), word, "shifted fake bold at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn form_rows_in_mixed_sizes_still_read_across() {
+        let mut glyphs = Vec::new();
+        for (row, (label, value)) in [("Name", "Alice"), ("Street", "Main"), ("City", "Oslo")]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 20.0 + 30.0 * row as f32;
+            for (s, x, h) in [(label, 10.0, 8.0), (value, 100.0, 12.0)] {
+                for (index, ch) in s.chars().enumerate() {
+                    let x0 = x + index as f32 * h * 0.6;
+                    glyphs.push(em_box(&ch.to_string(), x0, base - h, x0 + h * 0.6, base));
+                }
+            }
+        }
+        assert_eq!(plain(&glyphs), "Name\nAlice\nStreet\nMain\nCity\nOslo");
+        let offset = [
+            ("Name", 10.0, 10.0),
+            ("Val1", 100.0, 16.0),
+            ("Addr", 10.0, 40.0),
+            ("Val2", 100.0, 46.0),
+            ("City", 10.0, 70.0),
+            ("Val3", 100.0, 76.0),
+        ];
+        assert_eq!(lines(&offset), "Name\nVal1\nAddr\nVal2\nCity\nVal3");
+    }
+
+    #[test]
+    fn a_column_does_not_jump_to_a_distant_footer_footnote_or_caption() {
+        let footer = [
+            ("L1", 10.0, 10.0),
+            ("L2", 10.0, 24.0),
+            ("L3", 10.0, 48.0),
+            ("R1", 200.0, 10.0),
+            ("R2", 200.0, 24.0),
+            ("R3", 200.0, 48.0),
+            ("Pg7", 10.0, 400.0),
+        ];
+        assert_eq!(lines(&footer), "L1\nL2\nR1\nR2\nL3\nR3\nPg7");
+        let footnote = [
+            ("L1", 10.0, 10.0),
+            ("L2", 10.0, 24.0),
+            ("L3", 10.0, 48.0),
+            ("R1", 200.0, 10.0),
+            ("R2", 200.0, 24.0),
+            ("R3", 200.0, 48.0),
+            ("Note", 10.0, 380.0),
+            ("Pg7", 200.0, 400.0),
+        ];
+        assert_eq!(lines(&footnote), "L1\nL2\nR1\nR2\nL3\nR3\nNote\nPg7");
+        let caption = [
+            ("L1", 10.0, 10.0),
+            ("L2", 10.0, 24.0),
+            ("L3", 10.0, 38.0),
+            ("R1", 200.0, 10.0),
+            ("R2", 200.0, 24.0),
+            ("R3", 200.0, 38.0),
+            ("Cap", 10.0, 260.0),
+            ("M1", 10.0, 290.0),
+            ("M2", 10.0, 304.0),
+            ("N1", 200.0, 290.0),
+            ("N2", 200.0, 304.0),
+        ];
+        assert_eq!(
+            lines(&caption),
+            "L1\nL2\nL3\nR1\nR2\nR3\nCap\nM1\nM2\nN1\nN2"
+        );
+    }
+
+    #[test]
+    fn tracked_text_keeps_letters_together() {
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "CHAPTER", 10.0, 10.0, 9.0);
+        word(&mut glyphs, "FOUR", 10.0 + 7.0 * 9.0 + 5.0, 10.0, 9.0);
+        assert_eq!(plain(&glyphs), "CHAPTER FOUR");
+    }
+
+    #[test]
+    fn short_tracked_ellipses_remain_searchable() {
+        for dots in [3, 4] {
+            let mut glyphs = Vec::new();
+            for i in 0..dots {
+                let x = 10.0 + i as f32 * 4.0;
+                glyphs.push(em_box(".", x, 10.0, x + 2.0, 20.0));
+            }
+            assert_eq!(plain(&glyphs), ".".repeat(dots));
+            let mut with_text = glyphs.clone();
+            with_text.insert(0, em_box("A", 0.0, 10.0, 6.0, 20.0));
+            let x = 12.0 + dots as f32 * 4.0;
+            with_text.push(em_box("B", x, 10.0, x + 6.0, 20.0));
+            assert_eq!(plain(&with_text), format!("A {} B", ".".repeat(dots)));
+        }
+    }
+
+    #[test]
+    fn rtl_runs_come_out_in_logical_order_and_cjk_has_no_spaces() {
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "םולש", 10.0, 10.0, 6.0);
+        assert_eq!(plain(&glyphs), "שלום");
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "每个字", 10.0, 10.0, 9.0);
+        assert_eq!(plain(&glyphs), "每个字");
+    }
+
+    #[test]
+    fn word_gaps_follow_position_not_drawing_order() {
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "19.4", 40.0, 10.0, 6.0);
+        word(&mut glyphs, "20.0", 10.0, 10.0, 6.0);
+        assert_eq!(plain(&glyphs), "20.0 19.4");
+        let mut glyphs = Vec::new();
+        word(&mut glyphs, "םלוע", 10.0, 10.0, 6.0);
+        word(&mut glyphs, "םולש", 40.0, 10.0, 6.0);
+        assert_eq!(plain(&glyphs), "שלום עולם");
+    }
+
+    #[test]
+    fn rtl_line_with_number_and_punctuation_reads_in_logical_order() {
+        let line = |words: &[&str]| {
+            let mut glyphs = Vec::new();
+            let mut x = 10.0;
+            for text in words {
+                word(&mut glyphs, text, x, 10.0, 6.0);
+                x += text.chars().count() as f32 * 6.0 + 6.0;
+            }
+            plain(&glyphs)
+        };
+        assert_eq!(line(&["םילקש", "120", "ריחמ"]), "מחיר 120 שקלים");
+        assert_eq!(
+            line(&[".הקידב", "ךמסמ", "והז", ":תירבע"]),
+            "עברית: זהו מסמך בדיקה."
+        );
+        assert_eq!(line(&["باتك", "12.5", "ددع"]), "عدد 12.5 كتاب");
+        assert_eq!(line(&["םלוע", "םולש"]), "שלום עולם");
+        assert_eq!(line(&["Total", "םולש", "price"]), "Total שלום price");
     }
 
     #[test]
