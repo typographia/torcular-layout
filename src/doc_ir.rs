@@ -507,6 +507,21 @@ struct FlatLine<'a> {
     vertical: bool,
     /// The line carries a run gap of ≥ 2 em (a table row's cell padding).
     row_like: bool,
+    /// (text, origin.x, advance.x) of the line's non-whitespace runs,
+    /// unsorted — the raw material for cell-sized segments.
+    runs: Vec<(String, crate::Coord, crate::Coord)>,
+}
+
+/// One cell-sized segment of a source line: the runs between "large"
+/// inter-run gaps (≥ 2 em — table cell padding).  Cell-anchored emission
+/// translates and re-places each segment at its own anchor, so a table
+/// row keeps its per-cell columns instead of one merged string.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceSeg {
+    pub text: String,
+    /// Segment-left x and ink width, in points (page space).
+    pub x_pt: f64,
+    pub width_pt: f64,
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
@@ -523,6 +538,10 @@ pub struct SourceLine {
     /// translated line to this width with a horizontal text-matrix scale,
     /// so the clone reproduces the source line rhythm exactly.
     pub width_pt: f64,
+    /// Cell-sized segments (see [`SourceSeg`]); empty when the line has no
+    /// large inter-run gap (plain prose) — emission then falls back to the
+    /// whole line.
+    pub segments: Vec<SourceSeg>,
     /// The source font's resource name (page /Resources /Font key).
     pub font: String,
     pub size_pt: f64,
@@ -672,6 +691,11 @@ pub fn build_paragraphs_full(
                         next_x - (cur_x + cur_advance) >= two_em
                     })
                 },
+                runs: runs
+                    .iter()
+                    .filter(|run| !run.text.trim().is_empty())
+                    .map(|run| (run.text.clone(), run.origin.x, run.advance.x))
+                    .collect(),
             });
         }
     }
@@ -807,14 +831,58 @@ pub fn build_paragraphs_full(
         paragraph_lines.push(
             group
                 .iter()
-                .map(|line| SourceLine {
-                    text: line.text.to_string(),
-                    x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
-                    baseline_pt: line.baseline as f64 / MICRO_POINTS_PER_POINT as f64,
-                    width_pt: (line.bbox.right - line.bbox.left) as f64
-                        / MICRO_POINTS_PER_POINT as f64,
-                    font: line.font.clone(),
-                    size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
+                .map(|line| {
+                    let size_m = if line.size > 0 {
+                        line.size
+                    } else {
+                        10 * MICRO_POINTS_PER_POINT as i64
+                    };
+                    let two_em = size_m * 2;
+                    let space_em = size_m / 5;
+                    // Merge runs into cell-sized segments (µpt space):
+                    // split where the inter-run gap reaches two em (cell
+                    // padding), join closer runs, inserting a space for
+                    // word-sized gaps so prose words stay separate.
+                    let mut sorted: Vec<&(String, crate::Coord, crate::Coord)> =
+                        line.runs.iter().collect();
+                    sorted.sort_by_key(|(_, x, _)| *x);
+                    let mut merged: Vec<(String, crate::Coord, crate::Coord)> = Vec::new();
+                    for (text, x, advance) in sorted {
+                        match merged.last_mut() {
+                            Some((seg_text, seg_x, seg_w))
+                                if x - (*seg_x + *seg_w) < two_em =>
+                            {
+                                if x - (*seg_x + *seg_w) >= space_em {
+                                    seg_text.push(' ');
+                                }
+                                seg_text.push_str(text);
+                                *seg_w = x + advance - *seg_x;
+                            }
+                            _ => merged.push((text.clone(), *x, *advance)),
+                        }
+                    }
+                    let mut segments: Vec<SourceSeg> = merged
+                        .iter()
+                        .map(|(text, x, width)| SourceSeg {
+                            text: text.clone(),
+                            x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                            width_pt: *width as f64 / MICRO_POINTS_PER_POINT as f64,
+                        })
+                        .collect();
+                    if segments.len() < 2 {
+                        // Plain prose line: whole-line emission.
+                        segments.clear();
+                    }
+                    SourceLine {
+                        text: line.text.to_string(),
+                        x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
+                        baseline_pt: line.baseline as f64 / MICRO_POINTS_PER_POINT as f64,
+                        width_pt: (line.bbox.right - line.bbox.left) as f64
+                            / MICRO_POINTS_PER_POINT as f64,
+                        segments,
+                        font: line.font.clone(),
+                        size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
+                    }
                 })
                 .collect(),
         );
@@ -1427,6 +1495,7 @@ mod tests {
             font: "F1".to_string(),
             vertical: false,
             row_like: false,
+            runs: Vec::new(),
         };
         let l1 = line("The quick brown fox jumps over", 0, 500 * m);
         let l2 = line("the lazy dog near", 0, 460 * m);
