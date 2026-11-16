@@ -168,9 +168,7 @@ impl Default for PageBox {
     }
 }
 
-#[cfg(feature = "pdfjs-bidi")]
 pub mod pdfjs_bidi;
-#[cfg(feature = "pdfjs-bidi")]
 mod pdfjs_bidi_tables;
 
 mod flow;

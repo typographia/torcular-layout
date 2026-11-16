@@ -6,8 +6,40 @@
 //! 实现的是 T.88/TR9 的一个 2011 年代子集（无 embedding、无 L1 行重置、
 //! 无 L3/L4），与 pdf.js 的行为逐位一致——包括其旧版类表与 30% 检测。
 
-use crate::pdfjs_bidi_tables::{BASE_TYPES as base_types, ARABIC_TYPES as arabic_types, BidiType};
+use crate::pdfjs_bidi_tables::{BidiType, ARABIC_TYPES as arabic_types, BASE_TYPES as base_types};
 use BidiType::*;
+
+/// Whether pdf.js's `bidi(text, -1, vertical)` would choose the RTL
+/// paragraph direction.  This is the same 30% / length-4 rule as `reorder`.
+pub fn is_rtl(text: &str) -> bool {
+    let mut num_bidi = 0usize;
+    let mut length = 0usize;
+    for ch in text.chars() {
+        length += 1;
+        let code = ch as u32;
+        let class = if code <= 0x00ff {
+            base_types[code as usize]
+        } else if (0x0590..=0x05f4).contains(&code) {
+            R
+        } else if (0x0600..=0x06ff).contains(&code) {
+            arabic_types[(code & 0xff) as usize].unwrap_or(L)
+        } else if (0x0700..=0x08ac).contains(&code)
+            || (0xfb50..=0xfdff).contains(&code)
+            || (0xfe70..=0xfeff).contains(&code)
+        {
+            Al
+        } else {
+            L
+        };
+        if matches!(class, R | Al | An) {
+            num_bidi += 1;
+        }
+    }
+    if num_bidi == 0 {
+        return false;
+    }
+    !((num_bidi as f64) / (length as f64) < 0.3 && length > 4)
+}
 
 /// pdf.js `bidi(str, -1, vertical)` 的文本部分：返回重排后的字符串。
 pub fn reorder(text: &str) -> String {
@@ -48,9 +80,7 @@ pub fn reorder(text: &str) -> String {
     if num_bidi == 0 {
         return text.to_string();
     }
-    let start_level = if (num_bidi as f64) / (chars.len() as f64) < 0.3
-        && chars.len() > 4
-    {
+    let start_level = if (num_bidi as f64) / (chars.len() as f64) < 0.3 && chars.len() > 4 {
         0usize
     } else {
         1usize

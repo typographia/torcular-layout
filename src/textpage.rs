@@ -155,11 +155,15 @@ impl LayoutPage {
             }
             let advance = run.advance;
             chunks.push(TextChunk {
-                text: run.text.clone(),
+                text: crate::pdfjs_bidi::reorder(&run.text),
                 bbox: run_bbox(run, &table),
                 baseline: axis_baseline(run.origin, run_axis(run)),
                 orientation: run.orientation,
-                dir: run.dir,
+                dir: if crate::pdfjs_bidi::is_rtl(&run.text) {
+                    TextDirection::Rtl
+                } else {
+                    TextDirection::Ltr
+                },
                 font: run.font.clone(),
                 font_size: run.font_size,
                 width: ((advance.x as f64).hypot(advance.y as f64)).round() as Coord,
@@ -475,11 +479,36 @@ fn order_runs(runs: &[TextRun], table: &crate::GlyphTable<'_>) -> Vec<PendingLin
                 });
             }
             Some(line) => {
-                let last_index = line.runs.last().expect("line is never empty").0;
+                // pdfium decides a vertical break against the previous object
+                // in x/y reading order and the accumulated line rect, not the
+                // last painted object.
+                let vertical_position = first
+                    .vertical
+                    .then(|| insertion_position(first, &line.runs, runs));
+                let last_index = vertical_position
+                    .and_then(|position| position.checked_sub(1))
+                    .map_or_else(
+                        || line.runs.last().expect("line is never empty").0,
+                        |position| line.runs[position].0,
+                    );
                 let last = &runs[last_index];
+                let line_bbox = line
+                    .runs
+                    .iter()
+                    .map(|&(_, bbox)| bbox)
+                    .reduce(Rect::union)
+                    .unwrap_or(run_boxes[last_index]);
                 let first_width = first_glyph_width(first, table);
                 let last_width = last_glyph_width(last, table);
-                let decision = line_decision(first, last, first_width, last_width);
+                let decision = line_decision(
+                    first,
+                    last,
+                    first_width,
+                    last_width,
+                    run_boxes[start],
+                    run_boxes[last_index],
+                    line_bbox,
+                );
                 if decision == LineDecision::NewLine {
                     lines.push(current.take().expect("checked above"));
                     current = Some(PendingLine {
@@ -539,21 +568,28 @@ fn line_decision(
     last: &TextRun,
     first_width: Coord,
     last_width: Coord,
+    run_box: Rect,
+    last_box: Rect,
+    line_box: Rect,
 ) -> LineDecision {
     if run.orientation != last.orientation {
         return LineDecision::NewLine;
     }
     if run.vertical {
-        // Vertical writing: the row advances along y, and pdfium uses
-        // horizontal overlap to decide the next column.
-        let run_left = run.origin.x;
-        let last_left = last.origin.x;
-        let run_right = run_left + run.font_size.abs();
-        let last_right = last_left + last.font_size.abs();
-        return if run_right.min(last_right) > run_left.max(last_left) {
-            LineDecision::SameRow
-        } else {
+        // pdfium `EndVerticalLine`: a column ends when the new object no
+        // longer overlaps the current line's accumulated rect horizontally.
+        // Rects narrower than a tenth of the font size do not trigger it.
+        if run_box.width().abs() <= run.font_size.abs() / 10
+            || last_box.width().abs() <= last.font_size.abs() / 10
+        {
+            return LineDecision::SameRow;
+        }
+        let left = run_box.left.max(line_box.left);
+        let right = run_box.right.min(line_box.right);
+        return if right <= left {
             LineDecision::NewLine
+        } else {
+            LineDecision::SameRow
         };
     }
     // A horizontal line also ends when the two text-object rects no longer
@@ -995,6 +1031,17 @@ mod tests {
     }
 
     #[test]
+    fn pdfjs_chunks_apply_bidi_direction_and_order() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(row_of(['ם', 'ו', 'ל', 'ש'], 10 * m, 100 * m, 12, 1));
+        let chunks = page.build_pdfjs_chunks();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "שלום");
+        assert_eq!(chunks[0].dir, TextDirection::Rtl);
+    }
+
+    #[test]
     fn pdfcraft_flow_reads_columns_left_then_right() {
         let m = MICRO_POINTS_PER_POINT;
         let mut page = LayoutPage::new(1, PageBox::default());
@@ -1030,6 +1077,40 @@ mod tests {
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
         assert_eq!(text.lines[0].text, "AAAA BBBB");
+    }
+
+    fn vertical_glyph(text: char, x: i64, y: i64, size: i64, left: i64, right: i64) -> Glyph {
+        let m = MICRO_POINTS_PER_POINT;
+        Glyph {
+            text: GlyphText::char(text),
+            text_object: 1,
+            mcid: crate::NO_MCID,
+            font: 0,
+            font_size: size * m,
+            tfs: size * m,
+            origin: Point::new(x * m, y * m),
+            advance: Point::new(0, -size * m),
+            pen: Point::new(0, -size * m),
+            trm: [0, size * m, size * m, 0],
+            bbox_tight: Rect::new(left * m, (y - size) * m, right * m, y * m),
+            dir: TextDirection::Ltr,
+            vertical: true,
+            rise: 0,
+            flags: GlyphFlags::default(),
+        }
+    }
+
+    #[test]
+    fn vertical_columns_use_the_accumulated_line_rect() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = vertical_glyph('A', 10, 100, 12, 0, 40);
+        first.text_object = 1;
+        let mut second = vertical_glyph('B', 35, 100, 12, 25, 45);
+        second.text_object = 2;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AB");
     }
 
     #[test]
