@@ -192,19 +192,36 @@ fn line_decision(
             LineDecision::NewLine
         };
     }
-    let gap = (run.origin.y - last.origin.y).abs();
-    let size = run.font_size.abs().max(last.font_size.abs());
+    let delta = run.origin.y - last.origin.y;
+    let gap = delta.abs();
     let row_threshold = first_width.max(last_width) / 2;
-    let band = (size as f64 * 0.72) as Coord;
     if gap <= row_threshold.max(1_000) {
-        LineDecision::SameRow
-    } else if gap <= band {
+        return LineDecision::SameRow;
+    }
+    // A line break is considered above +2T or below -3T, T = row_threshold/2.
+    // The asymmetric window is pdfium's ProcessInsertObject condition.
+    let t = row_threshold.max(1_000) / 2;
+    let newline_candidate = if delta > 0 { true } else { gap >= 3 * t };
+    if !newline_candidate {
+        return LineDecision::PaintOrder;
+    }
+    // Suppress the break when either text-object rect contains the other
+    // object's position: re.Contains(this_pos) or re2.Contains(prev_pos).
+    let last_top = last.origin.y + last.band_top;
+    let last_bottom = last.origin.y + last.band_bottom;
+    let run_top = run.origin.y + run.band_top;
+    let run_bottom = run.origin.y + run.band_bottom;
+    let prev_contains = run.origin.y >= last_bottom && run.origin.y <= last_top;
+    let this_contains = last.origin.y >= run_bottom && last.origin.y <= run_top;
+    if last.glyph_count() > 1
+        && last.dir == crate::TextDirection::Ltr
+        && (prev_contains || this_contains)
+    {
         LineDecision::PaintOrder
     } else {
         LineDecision::NewLine
     }
 }
-
 
 /// Advance of the first/last glyph, matching pdfium's `GetItemInfo(0)` and
 /// `GetItemInfo(nItems - 1)` when it computes the row threshold.
@@ -405,14 +422,20 @@ mod tests {
     fn suppressed_row_break_keeps_paint_order() {
         let m = MICRO_POINTS_PER_POINT;
         let mut page = LayoutPage::new(1, PageBox::default());
+        // pdfium's same-row correction requires more than one item in the
+        // previous object, so use two glyphs per show object.
         let mut first = glyph('B', 300 * m, 100 * m, 12);
         first.text_object = 1;
+        let mut first_tail = glyph('B', 305 * m, 100 * m, 12);
+        first_tail.text_object = 1;
         let mut second = glyph('A', 100 * m, 105 * m, 12);
         second.text_object = 2;
-        page.set_glyphs(vec![first, second]);
+        let mut second_tail = glyph('A', 105 * m, 105 * m, 12);
+        second_tail.text_object = 2;
+        page.set_glyphs(vec![first, first_tail, second, second_tail]);
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
-        assert_eq!(text.lines[0].text, "B A");
+        assert_eq!(text.lines[0].text, "BB AA");
     }
 
     #[test]
@@ -453,11 +476,13 @@ mod tests {
         let mut page = LayoutPage::new(1, PageBox::default());
         let mut base = glyph('A', 10 * m, 100 * m, 10);
         base.text_object = 1;
-        let mut superscript = glyph('2', 35 * m, 104 * m, 5);
+        let mut base_tail = glyph('A', 15 * m, 100 * m, 10);
+        base_tail.text_object = 1;
+        let mut superscript = glyph('2', 20 * m, 104 * m, 5);
         superscript.text_object = 2;
-        page.set_glyphs(vec![base, superscript]);
+        page.set_glyphs(vec![base, base_tail, superscript]);
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
-        assert_eq!(text.lines[0].text, "A2");
+        assert_eq!(text.lines[0].text, "AA2");
     }
 }

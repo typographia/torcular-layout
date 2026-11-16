@@ -277,6 +277,9 @@ pub struct GlyphStyle {
     pub tfs: i32,
     pub rise: i32,
     pub vertical: bool,
+    /// Font-metric band around the baseline, in user-space micro-points.
+    pub band_top: Coord,
+    pub band_bottom: Coord,
     /// `[size_h, size_v, axis_x, axis_y]` as f64 bit patterns.  Computed once
     /// per style so grouping does not repeat hypot/normalization per glyph.
     pub metric_bits: [u64; 4],
@@ -515,6 +518,9 @@ pub struct TextRun {
     pub dir: TextDirection,
     pub vertical: bool,
     pub rise: Coord,
+    /// Font-metric band around the baseline, in user-space micro-points.
+    pub band_top: Coord,
+    pub band_bottom: Coord,
     /// Text-axis angle in degrees: 0 = left-to-right, 90 = bottom-to-top,
     /// 180 = right-to-left, 270 = top-to-bottom.  Vertical writing mode is
     /// normalised to 90 so a vertical line has one consistent axis.
@@ -1059,6 +1065,8 @@ impl LayoutPage {
                 tfs: clamp_i32(glyph.tfs),
                 rise: clamp_i32(glyph.rise),
                 vertical: glyph.vertical,
+                band_top: glyph.bbox_tight.top - glyph.origin.y,
+                band_bottom: glyph.bbox_tight.bottom - glyph.origin.y,
                 metric_bits: GlyphStyle::compute_metrics(glyph.trm, glyph.vertical),
             };
             let style_id = self.intern_style(style);
@@ -1382,6 +1390,8 @@ fn build_runs(
             }
             run.advance.x += advance.x;
             run.advance.y += advance.y;
+            run.band_top = run.band_top.max(style.band_top);
+            run.band_bottom = run.band_bottom.min(style.band_bottom);
             if !glyph.is_invisible() {
                 run.rise = i64::from(style.rise);
             }
@@ -1416,6 +1426,8 @@ fn build_runs(
                 dir: glyph.dir,
                 vertical: style.vertical,
                 rise: i64::from(style.rise),
+                band_top: style.band_top,
+                band_bottom: style.band_bottom,
                 orientation,
                 glyph_start: index as u32,
                 glyph_len: 1,
@@ -2244,6 +2256,8 @@ mod tests {
             tfs: 12 * m,
             text_object: 1,
             show_object: 1,
+            band_top: 8 * m,
+            band_bottom: -2 * m,
             mcid: None,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),
