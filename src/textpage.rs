@@ -194,24 +194,42 @@ impl LayoutPage {
         let table = self.table();
         let mut glyphs = Vec::with_capacity(table.len());
         for index in 0..table.len() {
-            let axis = table.style(index).axis();
-            let orientation = axis_orientation(axis);
-            let quarter = match orientation {
-                90 => 3,
-                180 => 2,
-                -90 | 270 => 1,
-                _ => 0,
-            };
             let style = table.style(index);
+            let axis = style.axis();
+            let orientation = axis_orientation(axis);
             let view_rect = crate::flow::view_rect(table.bbox_tight(index));
-            let u = [axis.0 as f32, -axis.1 as f32];
-            let v = [-axis.1 as f32, -axis.0 as f32];
+            let (u, quarter) = if style.vertical {
+                // A vertical font advances along negative glyph y and keeps
+                // the glyph upright; pdfium's text direction is -c, -d.
+                let ux = -(style.trm[2] as f32);
+                let uy = style.trm[3] as f32;
+                let length = ux.hypot(uy).max(f32::MIN_POSITIVE);
+                let direction = [ux / length, uy / length];
+                let quarter = if direction[1] >= 0.0 { 1 } else { 3 };
+                (direction, quarter)
+            } else {
+                let quarter = match orientation {
+                    90 => 3,
+                    180 => 2,
+                    -90 | 270 => 1,
+                    _ => 0,
+                };
+                ([axis.0 as f32, -axis.1 as f32], quarter)
+            };
+            let v = [-u[1], u[0]];
             let origin = table.origin(index);
             let advance = table.advance(index);
             let width = ((advance.x as f64).hypot(advance.y as f64) / 1_000_000.0) as f32;
             let bottom = style.band_bottom as f32 / 1_000_000.0;
             let top = style.band_top as f32 / 1_000_000.0;
-            let quad = if width > 0.0 && top > bottom {
+            let quad = if style.vertical {
+                [
+                    [view_rect[0], view_rect[1]],
+                    [view_rect[2], view_rect[1]],
+                    [view_rect[2], view_rect[3]],
+                    [view_rect[0], view_rect[3]],
+                ]
+            } else if width > 0.0 && top > bottom {
                 let origin = [
                     origin.x as f32 / 1_000_000.0,
                     -(origin.y as f32) / 1_000_000.0,
