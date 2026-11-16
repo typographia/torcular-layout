@@ -132,7 +132,8 @@ impl LayoutPage {
         let table = self.table();
         let mut glyphs = Vec::with_capacity(table.len());
         for index in 0..table.len() {
-            let orientation = axis_orientation(table.style(index).axis());
+            let axis = table.style(index).axis();
+            let orientation = axis_orientation(axis);
             let quarter = match orientation {
                 90 => 3,
                 180 => 2,
@@ -144,6 +145,7 @@ impl LayoutPage {
                 rect: crate::flow::view_rect(table.bbox_tight(index)),
                 run: table.style(index).show_object,
                 quarter,
+                direction: [axis.0 as f32, -axis.1 as f32],
             });
         }
         let width = self.page_box.crop.width() as f32 / 1_000_000.0;

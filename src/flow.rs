@@ -19,6 +19,9 @@ pub(crate) struct FlowGlyph {
     pub run: u32,
     /// Nearest quarter turn in view space: 0 right, 1 down, 2 left, 3 up.
     pub quarter: u8,
+    /// Text direction in view space (right, down, ...), used to group
+    /// arbitrary-angle straight lines.
+    pub direction: [f32; 2],
 }
 
 /// One emitted flow line: glyph indices into the input slice in reading order,
@@ -234,14 +237,34 @@ fn to_upright(rect: [f32; 4], quarter: u8, width: f32, height: f32) -> [f32; 4] 
 /// Lay out a page with text in several quarter-turn frames.  Each frame is
 /// arranged upright, then the flows are emitted in their original top order.
 pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Vec<FlowLine> {
-    let mut groups: [Vec<usize>; 4] = Default::default();
+    enum FrameKey {
+        Quarter(u8),
+        Straight([f32; 2]),
+    }
+    let mut frames: Vec<(FrameKey, Vec<usize>)> = Vec::new();
     for (index, glyph) in glyphs.iter().enumerate() {
-        if let Some(group) = groups.get_mut(usize::from(glyph.quarter.min(3))) {
-            group.push(index);
+        let u = glyph.direction;
+        if u[0].abs().min(u[1].abs()) <= 0.15 {
+            let quarter = glyph.quarter.min(3);
+            if let Some((_, ids)) = frames
+                .iter_mut()
+                .find(|(key, _)| matches!(key, FrameKey::Quarter(value) if *value == quarter))
+            {
+                ids.push(index);
+            } else {
+                frames.push((FrameKey::Quarter(quarter), vec![index]));
+            }
+        } else if let Some((_, ids)) = frames
+            .iter_mut()
+            .find(|(key, _)| matches!(key, FrameKey::Straight(value) if compatible(*value, u)))
+        {
+            ids.push(index);
+        } else {
+            frames.push((FrameKey::Straight(u), vec![index]));
         }
     }
     let mut flows: Vec<(f32, Vec<FlowLine>)> = Vec::new();
-    for (quarter, ids) in groups.into_iter().enumerate() {
+    for (key, ids) in frames {
         if ids.is_empty() {
             continue;
         }
@@ -249,18 +272,46 @@ pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Ve
             .iter()
             .map(|&index| glyphs[index].rect[1])
             .fold(f32::INFINITY, f32::min);
-        let framed: Vec<FlowGlyph> = ids
-            .iter()
-            .map(|&index| {
-                let glyph = &glyphs[index];
-                FlowGlyph {
-                    text: glyph.text.clone(),
-                    rect: to_upright(glyph.rect, quarter as u8, width, height),
-                    run: glyph.run,
-                    quarter: 0,
-                }
-            })
-            .collect();
+        let framed: Vec<FlowGlyph> = match key {
+            FrameKey::Quarter(quarter) => ids
+                .iter()
+                .map(|&index| {
+                    let glyph = &glyphs[index];
+                    FlowGlyph {
+                        text: glyph.text.clone(),
+                        rect: to_upright(glyph.rect, quarter, width, height),
+                        run: glyph.run,
+                        quarter: 0,
+                        direction: glyph.direction,
+                    }
+                })
+                .collect(),
+            FrameKey::Straight([ux, uy]) => {
+                let project = |x: f32, y: f32| (x * ux + y * uy, -x * uy + y * ux);
+                ids.iter()
+                    .map(|&index| {
+                        let glyph = &glyphs[index];
+                        let [x0, y0, x1, y1] = glyph.rect;
+                        let (s0, t0) = project(x0, y0);
+                        let (s1, t1) = project(x1, y0);
+                        let (s2, t2) = project(x1, y1);
+                        let (s3, t3) = project(x0, y1);
+                        FlowGlyph {
+                            text: glyph.text.clone(),
+                            rect: [
+                                s0.min(s1).min(s2).min(s3),
+                                t0.min(t1).min(t2).min(t3),
+                                s0.max(s1).max(s2).max(s3),
+                                t0.max(t1).max(t2).max(t3),
+                            ],
+                            run: glyph.run,
+                            quarter: 0,
+                            direction: [ux, uy],
+                        }
+                    })
+                    .collect()
+            }
+        };
         let mut lines = arrange(&framed);
         for line in &mut lines {
             for glyph in &mut line.glyphs {
@@ -271,6 +322,10 @@ pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Ve
     }
     flows.sort_by(|a, b| a.0.total_cmp(&b.0));
     flows.into_iter().flat_map(|(_, lines)| lines).collect()
+}
+
+fn compatible(a: [f32; 2], b: [f32; 2]) -> bool {
+    a[0] * b[0] + a[1] * b[1] > 0.0 && (a[0] * b[1] - a[1] * b[0]).abs() <= 0.15
 }
 
 /// Lay out `glyphs` in pdfcraft's reading order.  Returned glyph indices are
@@ -1000,6 +1055,7 @@ mod tests {
             rect: [x0, y0, x1, y1],
             run: 0,
             quarter: 0,
+            direction: [1.0, 0.0],
         }
     }
 
@@ -1324,6 +1380,51 @@ mod tests {
             3 => [v0, height - u1, v1, height - u0],
             _ => rect,
         }
+    }
+
+    fn angled_word(
+        glyphs: &mut Vec<FlowGlyph>,
+        text: &str,
+        x: f32,
+        y: f32,
+        advance: f32,
+        u: [f32; 2],
+    ) {
+        let n = [-u[1], u[0]];
+        for (index, ch) in text.chars().enumerate() {
+            let along = index as f32 * advance;
+            let corners = [(0.0, 0.0), (6.0, 0.0), (6.0, 10.0), (0.0, 10.0)].map(|(a, b)| {
+                let a = along + a;
+                [x + u[0] * a + n[0] * b, y + u[1] * a + n[1] * b]
+            });
+            glyphs.push(FlowGlyph {
+                text: ch.to_string(),
+                rect: [
+                    corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min),
+                    corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min),
+                    corners
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f32::NEG_INFINITY, f32::max),
+                    corners
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f32::NEG_INFINITY, f32::max),
+                ],
+                run: 0,
+                quarter: 0,
+                direction: u,
+            });
+        }
+    }
+
+    #[test]
+    fn straight_angled_text_uses_its_own_baseline() {
+        let (sin, cos) = 30.0f32.to_radians().sin_cos();
+        let u = [cos, sin];
+        let mut glyphs = Vec::new();
+        angled_word(&mut glyphs, "Angled", 10.0, 10.0, 6.0, u);
+        assert_eq!(plain_flows(&glyphs, 300.0, 300.0), "Angled");
     }
 
     #[test]
