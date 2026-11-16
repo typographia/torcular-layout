@@ -1039,7 +1039,7 @@ impl LayoutPage {
         }
 
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, !build_line_text);
+        let runs = build_runs(&table, &self.fonts, !build_line_text, false);
         let (lines, runs, mcids) = build_lines(runs, &table, build_line_text);
         self.runs = runs;
         self.mcids = mcids;
@@ -1301,6 +1301,7 @@ fn build_runs(
     table: &GlyphTable<'_>,
     fonts: &[std::sync::Arc<str>],
     compact_text: bool,
+    pdfium: bool,
 ) -> Vec<TextRun> {
     let texts = &table.texts;
     let mut runs: Vec<TextRun> = Vec::with_capacity(table.len() / 8 + 1);
@@ -1328,7 +1329,8 @@ fn build_runs(
                     && run.vertical == style.vertical
                     && run.dir == glyph.dir
                     && run.orientation == orientation
-                    && run.mcid == style.mcid() =>
+                    && run.mcid == style.mcid()
+                    && (!pdfium || run.show_object == style.show_object) =>
             {
                 if is_zero_width_mark {
                     true
@@ -1362,6 +1364,7 @@ fn build_runs(
                             trailing_space,
                             glyph.starts_with_space(),
                             table.glyph(anchor).ends_with_space(),
+                            !pdfium,
                         ),
                         None => false,
                     }
@@ -1486,6 +1489,7 @@ fn continues_chunk(
     trailing_space: bool,
     glyph_starts_space: bool,
     anchor_ends_space: bool,
+    synthetic_spaces: bool,
 ) -> bool {
     let anchor_style = table.style(anchor);
     let anchor_origin = table.origin(anchor);
@@ -1512,7 +1516,8 @@ fn continues_chunk(
         return false;
     }
     let gap = advance_x;
-    if gap > (0.102 * size_h) as Coord
+    if synthetic_spaces
+        && gap > (0.102 * size_h) as Coord
         && gap <= (0.6 * size_h) as Coord
         && !glyph_starts_space
         && !anchor_ends_space

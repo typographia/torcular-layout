@@ -44,11 +44,11 @@ impl LayoutPage {
             return TextPage::default();
         }
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, false);
+        let runs = build_runs(&table, &self.fonts, false, true);
         let lines = order_runs(&runs, &table);
         let mut lines: Vec<TextLine> = lines
             .into_iter()
-            .filter_map(|line| finish_line(&runs, line))
+            .filter_map(|line| finish_line(&runs, &table, line))
             .collect();
         join_hyphenated_lines(&mut lines);
         TextPage { lines }
@@ -63,7 +63,7 @@ impl LayoutPage {
             return Vec::new();
         }
         let table = self.table();
-        build_runs(&table, &self.fonts, false)
+        build_runs(&table, &self.fonts, false, true)
     }
 
     /// Order a selected run set like pdfium, using this page's glyph table for
@@ -73,7 +73,7 @@ impl LayoutPage {
         let lines = order_runs(runs, &table);
         let mut lines: Vec<TextLine> = lines
             .into_iter()
-            .filter_map(|line| finish_line(runs, line))
+            .filter_map(|line| finish_line(runs, &table, line))
             .collect();
         join_hyphenated_lines(&mut lines);
         TextPage { lines }
@@ -308,25 +308,103 @@ fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
     }
 }
 
-/// A normal word gap between two separately painted show operators.  pdfium's
-/// `GenerateSpace` is matrix- and glyph-width based; this window covers the
-/// common case and deliberately excludes both kerning-sized gaps and far-apart
-/// objects such as a page number or a second column.
-fn gap_wants_space(previous: &TextRun, run: &TextRun) -> bool {
-    if previous.vertical || run.vertical {
+/// pdfium's `GenerateSpace` between two text objects, in the previous text
+/// object's coordinate frame.  `CPDF_TextPage::ProcessInsertObject` compares
+/// the gap against a threshold derived from the endpoint glyph widths; the
+/// same rule decides whether a word space enters the text page.
+fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<'_>) -> bool {
+    if previous.vertical || run.vertical || previous.glyph_count() == 0 || run.glyph_count() == 0 {
         return false;
     }
-    let previous_end = previous.origin.x + previous.advance.x;
-    let gap = run.origin.x as f64 - previous_end as f64;
-    let size = previous.font_size.abs().max(run.font_size.abs()) as f64;
-    if (run.origin.y - previous.origin.y).abs() as f64 > size * 0.3 {
-        // A raised/lowered run is a super/subscript, not a word gap.
+    // `ProcessInsertObject` returns kNone when the current char or the last
+    // character of the previous object is a space; the literal space is
+    // already in the text stream.
+    if previous.text.chars().next_back().is_some_and(char::is_whitespace)
+        || run.text.chars().next().is_some_and(char::is_whitespace)
+    {
         return false;
     }
-    gap > size * 0.5 && gap < size * 10.0
+    let previous_last = previous.glyph_at(previous.glyph_count() - 1);
+    let run_first = run.glyph_at(0);
+    let previous_style = table.style(previous_last);
+    let run_style = table.style(run_first);
+    let previous_size = previous.font_size.abs() as f64;
+    let run_size = run.font_size.abs() as f64;
+    if previous_size <= 0.0 || run_size <= 0.0 {
+        return false;
+    }
+    let previous_scale = previous_style.size_h() / previous_size;
+    let run_scale = run_style.size_h() / run_size;
+    if !previous_scale.is_finite() || previous_scale <= 0.0 || !run_scale.is_finite() || run_scale <= 0.0 {
+        return false;
+    }
+    // The text-object axis maps local x to page space.  pdfium's `pos` is the
+    // new object's position in the previous object's text matrix.
+    let axis = previous_style.axis();
+    let project = |x: i64, y: i64| -> f64 {
+        (x as f64 * axis.0 + y as f64 * axis.1) / previous_scale
+    };
+    let pos_x = project(
+        run.origin.x - previous.origin.x,
+        run.origin.y - previous.origin.y,
+    );
+    let last_origin = table.origin(previous_last);
+    let last_pos = project(
+        last_origin.x - previous.origin.x,
+        last_origin.y - previous.origin.y,
+    );
+    let last_advance = table.advance(previous_last);
+    let run_advance = table.advance(run_first);
+    let last_width = project(last_advance.x, last_advance.y).abs();
+    let this_width = project(run_advance.x, run_advance.y).abs();
+    // Font-unit widths, as pdfium's `GetCharWidth` returns them.
+    let n_last_width = last_width * 1000.0 / previous_size;
+    let n_this_width = this_width * 1000.0 / previous_size;
+    let mut threshold = normalize_space_threshold(n_last_width.max(n_this_width));
+    if n_last_width >= n_this_width {
+        threshold *= previous_size;
+    } else {
+        threshold *= run_size;
+        threshold = threshold * run_scale / previous_scale;
+    }
+    threshold /= 1000.0;
+    // pdfium's historical endpoint tweak (cpdf_textpage.cpp:1513-1516).
+    if (threshold < 1.4881 && threshold > 1.4879)
+        || (threshold < 1.39001 && threshold > 1.38999)
+    {
+        threshold *= 1.5;
+    }
+    if (last_pos + last_width - pos_x).abs() <= threshold {
+        return false;
+    }
+    let threshold_pos = threshold + last_width;
+    let pos_difference = pos_x - last_pos;
+    if pos_difference.abs() > threshold_pos {
+        return true;
+    }
+    if pos_x < 0.0 && -threshold_pos > pos_difference {
+        return true;
+    }
+    pos_difference > this_width + last_width
 }
 
-fn finish_line(runs: &[TextRun], line: PendingLine) -> Option<TextLine> {
+fn normalize_space_threshold(width: f64) -> f64 {
+    if width < 400.0 {
+        width / 2.0
+    } else if width < 700.0 {
+        width / 4.0
+    } else if width < 800.0 {
+        width / 5.0
+    } else {
+        width / 6.0
+    }
+}
+
+fn finish_line(
+    runs: &[TextRun],
+    table: &crate::GlyphTable<'_>,
+    line: PendingLine,
+) -> Option<TextLine> {
     if line.runs.is_empty() {
         return None;
     }
@@ -340,7 +418,8 @@ fn finish_line(runs: &[TextRun], line: PendingLine) -> Option<TextLine> {
         let run = &runs[index];
         if position > 0 {
             let previous = &runs[line.runs[position - 1].0];
-            if (previous.show_object != run.show_object && gap_wants_space(previous, run))
+            if (previous.show_object != run.show_object
+                && gap_wants_space(previous, run, table))
                 || line.paint_breaks.binary_search(&(position as u32)).is_ok()
             {
                 pending_space = !text.is_empty();
@@ -414,7 +493,9 @@ mod tests {
         page.set_glyphs(vec![right, left]);
         let text = page.build_pdfium_text_page();
         assert_eq!(text.lines.len(), 1);
-        assert_eq!(text.lines[0].text, "LR");
+        // pdfium's GenerateSpace inserts a word space between the two text
+        // objects even at this distance; the point of the test is x order.
+        assert_eq!(text.lines[0].text, "L R");
     }
 
     #[test]
@@ -465,6 +546,48 @@ mod tests {
         assert_eq!(text.lines.len(), 2);
         assert_eq!(text.lines[0].text, "B");
         assert_eq!(text.lines[1].text, "A");
+    }
+
+    fn row_of(text: [char; 4], x: i64, y: i64, size: i64, object: u32) -> Vec<Glyph> {
+        let m = MICRO_POINTS_PER_POINT;
+        text.into_iter()
+            .enumerate()
+            .map(|(index, ch)| {
+                let mut glyph = glyph(ch, x + index as i64 * 5 * m, y, size);
+                glyph.text_object = object;
+                glyph
+            })
+            .collect()
+    }
+
+    #[test]
+    fn generated_word_space_matches_pdfium_generate_space() {
+        let m = MICRO_POINTS_PER_POINT;
+        for (gap, expected) in [(m + m / 5, "AAAABBBB"), (m + 2 * m / 5, "AAAA BBBB")] {
+            let mut page = LayoutPage::new(1, PageBox::default());
+            let mut glyphs = row_of(['A'; 4], 10 * m, 100 * m, 12, 1);
+            glyphs.extend(row_of(['B'; 4], 30 * m + gap, 100 * m, 12, 2));
+            page.set_glyphs(glyphs);
+            let text = page.build_pdfium_text_page();
+            assert_eq!(text.lines.len(), 1);
+            assert_eq!(text.lines[0].text, expected, "gap={gap}");
+        }
+    }
+
+    #[test]
+    fn pdfium_mode_does_not_fake_a_space_inside_one_show_object() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut first = glyph('A', 10 * m, 100 * m, 12);
+        first.text_object = 1;
+        // 0.2 em beyond the advance: pdf.js would add a fake space inside the
+        // text chunk; pdfium keeps one CPDF_TextObject's items contiguous.
+        let mut second = glyph('B', 10 * m + 5 * m + 2 * m, 100 * m, 12);
+        second.text_object = 1;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "AB");
     }
 
     #[test]
