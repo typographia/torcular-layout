@@ -495,10 +495,10 @@ pub fn build_paragraphs_full(
     let mut size_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
     for block in &page.blocks {
         for line in &block.lines {
-            for run in &line.runs {
+            for run in page.line_runs(line) {
                 let size_pt = run.font_size as f64 / MICRO_POINTS_PER_POINT as f64;
                 *size_counts
-                    .entry((run.font.clone(), (size_pt * 4.0).round() as i64))
+                    .entry((run.font.to_string(), (size_pt * 4.0).round() as i64))
                     .or_insert(0) += run.text.chars().count();
             }
         }
@@ -521,9 +521,15 @@ pub fn build_paragraphs_full(
                 bbox: line.bbox,
                 baseline: line.baseline,
                 text: line.text.as_str(),
-                size: line.runs.first().map(|run| run.font_size).unwrap_or(0),
-                font: line.runs.first().map(|run| run.font.clone()).unwrap_or_default(),
-                vertical: line.runs.first().is_some_and(|run| run.vertical),
+                size: page.line_runs(line)
+                    .first()
+                    .map(|run| run.font_size)
+                    .unwrap_or(0),
+                font: page.line_runs(line)
+                    .first()
+                    .map(|run| run.font.to_string())
+                    .unwrap_or_default(),
+                vertical: page.line_runs(line).first().is_some_and(|run| run.vertical),
             });
         }
     }
@@ -618,10 +624,10 @@ pub fn build_paragraphs_full(
                 if !group.iter().any(|member| member.text == line.text.as_str() && member.baseline == line.baseline) {
                     continue;
                 }
-                for run in &line.runs {
+                for run in page.line_runs(line) {
                     let size_pt = run.font_size as f64 / MICRO_POINTS_PER_POINT as f64;
                     *group_counts
-                        .entry((run.font.clone(), (size_pt * 4.0).round() as i64))
+                        .entry((run.font.to_string(), (size_pt * 4.0).round() as i64))
                         .or_insert(0) += run.text.chars().count();
                 }
             }
