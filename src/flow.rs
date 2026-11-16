@@ -17,6 +17,8 @@ pub(crate) struct FlowGlyph {
     /// Show-operator identity; glyphs of one run are placed as a unit when
     /// they collide with another run.
     pub run: u32,
+    /// Nearest quarter turn in view space: 0 right, 1 down, 2 left, 3 up.
+    pub quarter: u8,
 }
 
 /// One emitted flow line: glyph indices into the input slice in reading order,
@@ -215,6 +217,60 @@ fn restarts_run(glyphs: &[&FlowGlyph], start: usize, next: usize, progress: f32)
         }
     }
     true
+}
+
+/// View-space box → the frame where text runs left to right, for text
+/// running `quarter` × 90° clockwise from that.
+fn to_upright(rect: [f32; 4], quarter: u8, width: f32, height: f32) -> [f32; 4] {
+    let [x0, y0, x1, y1] = rect;
+    match quarter {
+        1 => [y0, width - x1, y1, width - x0],
+        2 => [width - x1, height - y1, width - x0, height - y0],
+        3 => [height - y1, x0, height - y0, x1],
+        _ => rect,
+    }
+}
+
+/// Lay out a page with text in several quarter-turn frames.  Each frame is
+/// arranged upright, then the flows are emitted in their original top order.
+pub(crate) fn arrange_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> Vec<FlowLine> {
+    let mut groups: [Vec<usize>; 4] = Default::default();
+    for (index, glyph) in glyphs.iter().enumerate() {
+        if let Some(group) = groups.get_mut(usize::from(glyph.quarter.min(3))) {
+            group.push(index);
+        }
+    }
+    let mut flows: Vec<(f32, Vec<FlowLine>)> = Vec::new();
+    for (quarter, ids) in groups.into_iter().enumerate() {
+        if ids.is_empty() {
+            continue;
+        }
+        let top = ids
+            .iter()
+            .map(|&index| glyphs[index].rect[1])
+            .fold(f32::INFINITY, f32::min);
+        let framed: Vec<FlowGlyph> = ids
+            .iter()
+            .map(|&index| {
+                let glyph = &glyphs[index];
+                FlowGlyph {
+                    text: glyph.text.clone(),
+                    rect: to_upright(glyph.rect, quarter as u8, width, height),
+                    run: glyph.run,
+                    quarter: 0,
+                }
+            })
+            .collect();
+        let mut lines = arrange(&framed);
+        for line in &mut lines {
+            for glyph in &mut line.glyphs {
+                *glyph = ids[*glyph];
+            }
+        }
+        flows.push((top, lines));
+    }
+    flows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    flows.into_iter().flat_map(|(_, lines)| lines).collect()
 }
 
 /// Lay out `glyphs` in pdfcraft's reading order.  Returned glyph indices are
@@ -943,6 +999,7 @@ mod tests {
             text: text.into(),
             rect: [x0, y0, x1, y1],
             run: 0,
+            quarter: 0,
         }
     }
 
@@ -953,9 +1010,9 @@ mod tests {
         }
     }
 
-    fn plain(glyphs: &[FlowGlyph]) -> String {
+    fn join_lines(lines: &[FlowLine], glyphs: &[FlowGlyph]) -> String {
         let mut out = String::new();
-        for (line_index, line) in arrange(glyphs).iter().enumerate() {
+        for (line_index, line) in lines.iter().enumerate() {
             if line_index > 0 {
                 out.push('\n');
             }
@@ -967,6 +1024,14 @@ mod tests {
             }
         }
         out
+    }
+
+    fn plain(glyphs: &[FlowGlyph]) -> String {
+        join_lines(&arrange(glyphs), glyphs)
+    }
+
+    fn plain_flows(glyphs: &[FlowGlyph], width: f32, height: f32) -> String {
+        join_lines(&arrange_flows(glyphs, width, height), glyphs)
     }
 
     fn lines(at: &[(&str, f32, f32)]) -> String {
@@ -1249,6 +1314,36 @@ mod tests {
         glyphs.push(em_box("bc", 16.0, 10.0, 22.0, 20.0));
         let lines = arrange(&glyphs);
         assert_eq!(lines.iter().map(|line| line.glyphs.len()).sum::<usize>(), 5);
+    }
+
+    fn from_upright(rect: [f32; 4], quarter: u8, width: f32, height: f32) -> [f32; 4] {
+        let [u0, v0, u1, v1] = rect;
+        match quarter {
+            1 => [width - v1, u0, width - v0, u1],
+            2 => [width - u1, height - v1, width - u0, height - v0],
+            3 => [v0, height - u1, v1, height - u0],
+            _ => rect,
+        }
+    }
+
+    #[test]
+    fn quarter_turned_columns_use_their_own_frame() {
+        for quarter in 1..=3u8 {
+            let mut glyphs = Vec::new();
+            word(&mut glyphs, "AAAA", 10.0, 10.0, 6.0);
+            word(&mut glyphs, "BBBB", 200.0, 10.0, 6.0);
+            word(&mut glyphs, "CCCC", 10.0, 24.0, 6.0);
+            word(&mut glyphs, "DDDD", 200.0, 24.0, 6.0);
+            for glyph in &mut glyphs {
+                glyph.rect = from_upright(glyph.rect, quarter, 300.0, 200.0);
+                glyph.quarter = quarter;
+            }
+            assert_eq!(
+                plain_flows(&glyphs, 300.0, 200.0),
+                "AAAA\nCCCC\nBBBB\nDDDD",
+                "quarter {quarter}"
+            );
+        }
     }
 
     #[test]

@@ -132,14 +132,24 @@ impl LayoutPage {
         let table = self.table();
         let mut glyphs = Vec::with_capacity(table.len());
         for index in 0..table.len() {
+            let orientation = axis_orientation(table.style(index).axis());
+            let quarter = match orientation {
+                90 => 3,
+                180 => 2,
+                -90 | 270 => 1,
+                _ => 0,
+            };
             glyphs.push(crate::flow::FlowGlyph {
                 text: self.text(table.text(index)),
                 rect: crate::flow::view_rect(table.bbox_tight(index)),
                 run: table.style(index).show_object,
+                quarter,
             });
         }
+        let width = self.page_box.crop.width() as f32 / 1_000_000.0;
+        let height = self.page_box.crop.height() as f32 / 1_000_000.0;
         let mut lines = Vec::new();
-        for flow_line in crate::flow::arrange(&glyphs) {
+        for flow_line in crate::flow::arrange_flows(&glyphs, width, height) {
             let mut text = String::new();
             let mut bbox = Rect::ZERO;
             let mut first = true;
