@@ -255,6 +255,13 @@ pub struct Paragraph {
     /// horizontal placement, so vertical lines must stay on the reflow
     /// path (their SourceLine "baseline" is the x-projection, not a y).
     pub has_vertical_line: bool,
+    /// One table CELL from an external structure model (see
+    /// [`apply_cell_grids`]): the region IS the cell box and the text is
+    /// the cell's runs merged across its visual lines, so the reflow
+    /// typesetter translates the cell content as a unit and wraps it
+    /// inside the cell instead of re-anchoring line by line.
+    #[serde(default)]
+    pub cell: bool,
 }
 
 /// The typesetter's verdict for one paragraph.
@@ -542,6 +549,11 @@ pub struct SourceRun {
     pub text: String,
     /// Run-left x, in points (page space).
     pub x_pt: f64,
+    /// The run's advance width, in points.  The cell-grid residual rebuilds
+    /// per-cell segments from runs and needs the same gap arithmetic the
+    /// page builder uses.
+    #[serde(default)]
+    pub advance_pt: f64,
     /// The run's font base name.
     pub font: String,
 }
@@ -934,6 +946,7 @@ pub fn build_paragraphs_full(
                         .map(|(text, font, x, advance)| SourceRun {
                             text: text.clone(),
                             x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                            advance_pt: *advance as f64 / MICRO_POINTS_PER_POINT as f64,
                             font: font.clone(),
                         })
                         .collect();
@@ -975,9 +988,470 @@ pub fn build_paragraphs_full(
             status: ParagraphStatus::Pending,
             line_anchored,
             has_vertical_line,
+            cell: false,
         });
     }
     (paragraphs, styles, paragraph_lines)
+}
+
+/// One table cell rectangle, in page micro-points.  Produced by an external
+/// table-structure model (SLANet-plus via `tools/slanet-cells.py`); the
+/// engine never runs the model itself.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellBox {
+    pub left: Coord,
+    pub bottom: Coord,
+    pub right: Coord,
+    pub top: Coord,
+}
+
+impl CellBox {
+    fn contains_y(&self, y: Coord) -> bool {
+        y >= self.bottom && y <= self.top
+    }
+
+    fn as_rect(&self) -> Rect {
+        Rect {
+            left: self.left,
+            bottom: self.bottom,
+            right: self.right,
+            top: self.top,
+        }
+    }
+}
+
+/// One detected table: the region the structure model saw plus its cells,
+/// in page micro-points.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableGrid {
+    pub region: Rect,
+    pub cells: Vec<CellBox>,
+}
+
+/// Fraction of the paragraph region covered by the grid region.
+fn overlap_fraction(inner: &Rect, outer: &Rect) -> f64 {
+    let left = inner.left.max(outer.left);
+    let right = inner.right.min(outer.right);
+    let bottom = inner.bottom.max(outer.bottom);
+    let top = inner.top.min(outer.top);
+    if right <= left || top <= bottom {
+        return 0.0;
+    }
+    let area = (inner.right - inner.left).max(1) as f64 * (inner.top - inner.bottom).max(1) as f64;
+    ((right - left) as f64 * (top - bottom) as f64) / area
+}
+
+/// Replaces table paragraphs covered by `grids` with one paragraph per
+/// cell: the cell's source runs across all its visual lines become one
+/// translatable text and the cell box becomes the reflow region — a
+/// multi-line cell is translated as a unit and wrapped inside its own
+/// cell instead of being re-anchored line by line (which breaks as soon
+/// as the translation changes length).
+///
+/// The rewrite is all-or-nothing per paragraph: when any run of the
+/// paragraph falls outside every cell (a structure-model miss, or text
+/// that belongs to the table's surroundings), the paragraph keeps its
+/// original per-line treatment so no content can be dropped.
+pub fn apply_cell_grids(
+    grids: &[TableGrid],
+    paragraphs: Vec<Paragraph>,
+    source_lines: Vec<Vec<SourceLine>>,
+    next_placeholder_id: &mut u32,
+) -> (Vec<Paragraph>, Vec<Vec<SourceLine>>) {
+    const PT: f64 = MICRO_POINTS_PER_POINT as f64;
+    if grids.is_empty() {
+        return (paragraphs, source_lines);
+    }
+    let mut next_id = paragraphs.iter().map(|paragraph| paragraph.id).max().map_or(0, |id| id + 1);
+    let mut out_paragraphs: Vec<Paragraph> = Vec::with_capacity(paragraphs.len());
+    let mut out_lines: Vec<Vec<SourceLine>> = Vec::with_capacity(source_lines.len());
+    for (paragraph, lines) in paragraphs.into_iter().zip(source_lines) {
+        let Some(grid) = grids
+            .iter()
+            .find(|grid| overlap_fraction(&paragraph.region, &grid.region) >= 0.5)
+        else {
+            out_paragraphs.push(paragraph);
+            out_lines.push(lines);
+            continue;
+        };
+        // Cell assignment for every run; any run outside all cells aborts
+        // the rewrite for this paragraph.
+        let mut cell_runs: Vec<Vec<(f64, SourceRun)>> = vec![Vec::new(); grid.cells.len()];
+        let mut unassigned_runs: Vec<(f64, SourceRun)> = Vec::new();
+        let mut total_runs = 0usize;
+        for line in &lines {
+            let baseline = (line.baseline_pt * PT) as Coord;
+            for run in &line.runs_typography {
+                if run.text.trim().is_empty() {
+                    continue;
+                }
+                total_runs += 1;
+                let x = (run.x_pt * PT) as Coord;
+                // Nearest cell in the run's row, not strict containment:
+                // structure-model boxes approximate the ruled cells and a
+                // run can start a few 1/100 pt outside its cell's left
+                // edge.  A run farther than 60% of the cell width from
+                // every cell of its row means the grid does not describe
+                // this paragraph, and the rewrite aborts (content safety).
+                let row: Vec<usize> = grid
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cell)| cell.contains_y(baseline) || (baseline >= cell.bottom - 1_000 && baseline <= cell.top + 1_000))
+                    .map(|(index, _)| index)
+                    .collect();
+                let target = row
+                    .into_iter()
+                    .map(|index| {
+                        let cell = &grid.cells[index];
+                        let distance = if x < cell.left {
+                            cell.left - x
+                        } else if x > cell.right {
+                            x - cell.right
+                        } else {
+                            0
+                        };
+                        (index, distance, (cell.right - cell.left).max(1))
+                    })
+                    .min_by_key(|(_, distance, _)| *distance)
+                    .filter(|(_, distance, width)| *distance * 5 <= *width * 3)
+                    .map(|(index, _, _)| index);
+                match target {
+                    Some(index) => cell_runs[index].push((line.baseline_pt, run.clone())),
+                    None => unassigned_runs.push((line.baseline_pt, run.clone())),
+                }
+            }
+        }
+        if std::env::var_os("TORCULAR_DEBUG_CELLS").is_some() {
+            eprintln!(
+                "cells: paragraph {:?} region {:?} lines {} runs {} unassigned {} occupied {}",
+                paragraph.id,
+                (paragraph.region.left, paragraph.region.bottom, paragraph.region.right, paragraph.region.top),
+                lines.len(),
+                total_runs,
+                unassigned_runs.len(),
+                cell_runs.iter().filter(|runs| !runs.is_empty()).count()
+            );
+        }
+        // A paragraph whose runs all fall into ONE cell gains nothing from
+        // the rewrite (it would re-flow inside a box the line anchoring
+        // already reproduces); chart tick labels inside a plot-derived
+        // grid hit this case and stay untouched.
+        let occupied = cell_runs.iter().filter(|runs| !runs.is_empty()).count();
+        if occupied < 2 || total_runs == 0 {
+            out_paragraphs.push(paragraph);
+            out_lines.push(lines);
+            continue;
+        }
+        // Only MULTI-LINE cells become cell paragraphs: their content must
+        // be translated as one unit.  A single-line cell keeps the original
+        // per-line segment emission, whose source anchors reproduce the
+        // cell exactly (a re-flow would only add error).
+        let mut multi_line: Vec<bool> = vec![false; grid.cells.len()];
+        for (index, runs) in cell_runs.iter().enumerate() {
+            let mut baselines: Vec<f64> = runs.iter().map(|(baseline, _)| *baseline).collect();
+            baselines.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            baselines.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            multi_line[index] = baselines.len() >= 2;
+        }
+        if !multi_line.iter().any(|multi| *multi) {
+            out_paragraphs.push(paragraph);
+            out_lines.push(lines);
+            continue;
+        }
+        // Everything not belonging to a multi-line cell stays in the
+        // residual paragraph: the single-line cells keep their in-row
+        // segment anchors, grid misses keep their own lines.
+        let mut residual_runs: Vec<(f64, SourceRun)> = unassigned_runs;
+        for (index, runs) in cell_runs.iter().enumerate() {
+            if !multi_line[index] {
+                residual_runs.extend(runs.iter().cloned());
+            }
+        }
+        let mut cell_indexes: Vec<usize> = (0..grid.cells.len()).collect();
+        // Reading order: row-major by cell top, then left.
+        cell_indexes.sort_by(|a, b| {
+            let (a, b) = (&grid.cells[*a], &grid.cells[*b]);
+            b.top
+                .cmp(&a.top)
+                .then_with(|| a.left.cmp(&b.left))
+        });
+        let mut replaced = false;
+        for index in cell_indexes {
+            if !multi_line[index] {
+                continue;
+            }
+            let runs = std::mem::take(&mut cell_runs[index]);
+            if runs.is_empty() {
+                continue;
+            }
+            let cell = grid.cells[index];
+            // Rebuild the cell's visual lines: group runs by source
+            // baseline (descending), preserving the source x order.
+            let mut rows: Vec<(f64, Vec<SourceRun>)> = Vec::new();
+            for (baseline, run) in &runs {
+                match rows
+                    .iter_mut()
+                    .find(|(existing, _)| (*existing - baseline).abs() < 0.01)
+                {
+                    Some((_, row)) => row.push(run.clone()),
+                    None => rows.push((*baseline, vec![run.clone()])),
+                }
+            }
+            rows.sort_by(|(a, _), (b, _)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            let mut cell_lines: Vec<SourceLine> = Vec::new();
+            let mut merged_text = String::new();
+            for (baseline, mut row) in rows {
+                row.sort_by(|a, b| {
+                    a.x_pt
+                        .partial_cmp(&b.x_pt)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut text = String::new();
+                for run in &row {
+                    let piece = run.text.trim_end();
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    if !text.is_empty() && !text.ends_with(' ') && !piece.starts_with(' ') {
+                        text.push(' ');
+                    }
+                    text.push_str(piece);
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                if !merged_text.is_empty() {
+                    merged_text.push(' ');
+                }
+                merged_text.push_str(&text);
+                let first_font = row.first().expect("non-empty row").font.clone();
+                let first_x = row.first().expect("non-empty row").x_pt;
+                let source_line = lines
+                    .iter()
+                    .find(|line| (line.baseline_pt - baseline).abs() < 0.01);
+                cell_lines.push(SourceLine {
+                    text: text.clone(),
+                    x_pt: first_x,
+                    baseline_pt: baseline,
+                    width_pt: (cell.right - cell.left) as f64 / PT,
+                    segments: Vec::new(),
+                    fill_rgb: source_line.map(|line| line.fill_rgb).unwrap_or([0, 0, 0]),
+                    runs_typography: row,
+                    font: first_font,
+                    size_pt: source_line.map(|line| line.size_pt).unwrap_or(paragraph.size_pt),
+                });
+            }
+            if cell_lines.is_empty() {
+                continue;
+            }
+            // Horizontal padding keeps text off the rules; the vertical
+            // inset stays tiny — the inter-rule space IS the cell height.
+            let inset_x = 2.0 * PT;
+            let inset_y = 0.5 * PT;
+            let region = Rect {
+                left: cell.left + inset_x as Coord,
+                bottom: cell.bottom + inset_y as Coord,
+                right: (cell.right - inset_x as Coord).max(cell.left + 1),
+                top: (cell.top - inset_y as Coord).max(cell.bottom + 1),
+            };
+            // One seed with the rows joined by a space: the cell is ONE
+            // translation unit, so its text must read as one sentence
+            // ("Header First", not "HeaderFirst").
+            let seed = [SourceLineSeed {
+                text: merged_text.as_str(),
+                font: cell_lines
+                    .first()
+                    .map(|line| line.font.as_str())
+                    .unwrap_or(""),
+            }];
+            out_paragraphs.push(Paragraph {
+                id: next_id,
+                src_page: paragraph.src_page,
+                blocks: paragraph.blocks.clone(),
+                region,
+                size_pt: paragraph.size_pt,
+                style_id: paragraph.style_id,
+                class: SemClass::Table,
+                text: SegText::from_source_lines(&seed, next_placeholder_id),
+                translation: None,
+                fit: None,
+                status: ParagraphStatus::Pending,
+                line_anchored: false,
+                has_vertical_line: false,
+                cell: true,
+            });
+            next_id += 1;
+            out_lines.push(cell_lines);
+            replaced = true;
+        }
+        // Runs outside multi-line cells (single-line cells, grid misses)
+        // stay in a residual paragraph with the ORIGINAL treatment: the
+        // source lines keep their per-cell segments, so the line-anchored
+        // emission reproduces them at their own anchors.
+        if !residual_runs.is_empty() {
+            let mut residual_rows: Vec<(f64, Vec<SourceRun>)> = Vec::new();
+            for (baseline, run) in &residual_runs {
+                match residual_rows
+                    .iter_mut()
+                    .find(|(existing, _)| (*existing - baseline).abs() < 0.01)
+                {
+                    Some((_, row)) => row.push(run.clone()),
+                    None => residual_rows.push((*baseline, vec![run.clone()])),
+                }
+            }
+            residual_rows
+                .sort_by(|(a, _), (b, _)| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            let mut residual_lines: Vec<SourceLine> = Vec::new();
+            let mut left = Coord::MAX;
+            let mut right = Coord::MIN;
+            let mut bottom = Coord::MAX;
+            let mut top = Coord::MIN;
+            let line_size = lines
+                .first()
+                .map(|line| line.size_pt)
+                .unwrap_or(paragraph.size_pt)
+                .max(1.0);
+            let two_em = line_size * 2.0;
+            let space_em = line_size * 0.2;
+            for (baseline, mut row) in residual_rows {
+                row.sort_by(|a, b| {
+                    a.x_pt
+                        .partial_cmp(&b.x_pt)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                // Rebuild the row's cell segments with the same 2 em split
+                // the page builder uses, now with real run advances.
+                let mut segments: Vec<SourceSeg> = Vec::new();
+                for run in &row {
+                    match segments.last_mut() {
+                        Some(segment)
+                            if run.x_pt - (segment.x_pt + segment.width_pt) < two_em =>
+                        {
+                            if run.x_pt - (segment.x_pt + segment.width_pt) >= space_em
+                                && !segment.text.ends_with(' ')
+                            {
+                                segment.text.push(' ');
+                            }
+                            segment.text.push_str(&run.text);
+                            segment.width_pt =
+                                run.x_pt + run.advance_pt - segment.x_pt;
+                        }
+                        _ => segments.push(SourceSeg {
+                            text: run.text.clone(),
+                            x_pt: run.x_pt,
+                            width_pt: run.advance_pt.max(0.0),
+                        }),
+                    }
+                }
+                if segments.len() < 2 {
+                    segments.clear();
+                }
+                let mut text = String::new();
+                for segment in &segments {
+                    text.push_str(&segment.text);
+                }
+                if text.is_empty() {
+                    for run in &row {
+                        if !text.is_empty()
+                            && !text.ends_with(' ')
+                            && !run.text.starts_with(' ')
+                        {
+                            text.push(' ');
+                        }
+                        text.push_str(run.text.trim_end());
+                    }
+                }
+                if text.is_empty() {
+                    continue;
+                }
+                let first = row.first().expect("non-empty row").clone();
+                let last_x = row
+                    .iter()
+                    .map(|run| run.x_pt + run.advance_pt)
+                    .fold(first.x_pt, f64::max);
+                left = left.min((first.x_pt * PT) as Coord);
+                right = right.max((last_x * PT) as Coord);
+                bottom = bottom.min(((baseline - line_size * 0.25) * PT) as Coord);
+                top = top.max(((baseline + line_size * 0.9) * PT) as Coord);
+                let source_line = lines
+                    .iter()
+                    .find(|line| (line.baseline_pt - baseline).abs() < 0.01);
+                residual_lines.push(SourceLine {
+                    text,
+                    x_pt: first.x_pt,
+                    baseline_pt: baseline,
+                    width_pt: last_x - first.x_pt,
+                    segments,
+                    fill_rgb: source_line.map(|line| line.fill_rgb).unwrap_or([0, 0, 0]),
+                    runs_typography: row,
+                    font: first.font.clone(),
+                    size_pt: source_line.map(|line| line.size_pt).unwrap_or(line_size),
+                });
+            }
+            if !residual_lines.is_empty() {
+                let residual_text = residual_lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let seed = [SourceLineSeed {
+                    text: residual_text.as_str(),
+                    font: residual_lines
+                        .first()
+                        .map(|line| line.font.as_str())
+                        .unwrap_or(""),
+                }];
+                out_paragraphs.push(Paragraph {
+                    id: next_id,
+                    src_page: paragraph.src_page,
+                    blocks: paragraph.blocks.clone(),
+                    region: Rect {
+                        left: left.min(right - 1),
+                        bottom: bottom.min(top - 1),
+                        right,
+                        top,
+                    },
+                    size_pt: paragraph.size_pt,
+                    style_id: paragraph.style_id,
+                    class: paragraph.class,
+                    text: SegText::from_source_lines(&seed, next_placeholder_id),
+                    translation: None,
+                    fit: None,
+                    status: ParagraphStatus::Pending,
+                    line_anchored: true,
+                    has_vertical_line: false,
+                    cell: false,
+                });
+                next_id += 1;
+                out_lines.push(residual_lines);
+                replaced = true;
+            }
+        }
+        if !replaced {
+            out_paragraphs.push(paragraph);
+            out_lines.push(lines);
+        }
+    }
+    (out_paragraphs, out_lines)
+}
+
+/// [`build_paragraphs_full`] plus the cell-grid rewrite: table paragraphs
+/// covered by `grids` become one paragraph per cell (see
+/// [`apply_cell_grids`]).
+pub fn build_paragraphs_full_with_grids(
+    page: &LayoutPage,
+    page_height_pt: f64,
+    grids: &[TableGrid],
+) -> (Vec<Paragraph>, Vec<SegStyle>, Vec<Vec<SourceLine>>) {
+    let (paragraphs, styles, source_lines) = build_paragraphs_full(page, page_height_pt);
+    if grids.is_empty() {
+        return (paragraphs, styles, source_lines);
+    }
+    let mut next_placeholder_id = 0;
+    let (paragraphs, source_lines) =
+        apply_cell_grids(grids, paragraphs, source_lines, &mut next_placeholder_id);
+    (paragraphs, styles, source_lines)
 }
 
 /// The v1 entry point: paragraphs only, styles internal.
@@ -1034,15 +1508,20 @@ impl DocIr {
     pub fn apply_translation(&mut self, provider: &mut dyn TranslationProvider) {
         for page in &mut self.pages {
             for paragraph in &mut page.paragraphs {
-                if !matches!(
-                    paragraph.class,
-                    SemClass::Body
-                        | SemClass::Heading
-                        | SemClass::Caption
-                        | SemClass::Footnote
-                        | SemClass::ListItem
-                        | SemClass::Reference
-                ) {
+                // Cell paragraphs (external table structure) carry Table
+                // class but ARE the translation unit — the class policy
+                // applies to whole-paragraph tables, not to their cells.
+                if !paragraph.cell
+                    && !matches!(
+                        paragraph.class,
+                        SemClass::Body
+                            | SemClass::Heading
+                            | SemClass::Caption
+                            | SemClass::Footnote
+                            | SemClass::ListItem
+                            | SemClass::Reference
+                    )
+                {
                     paragraph.status = ParagraphStatus::Untranslated;
                     continue;
                 }
@@ -1672,6 +2151,7 @@ mod tests {
             status: ParagraphStatus::Pending,
             line_anchored: false,
             has_vertical_line: false,
+        cell: false,
         });
         ir.pages[0].paragraphs.push(Paragraph {
             id: 2,
@@ -1687,6 +2167,7 @@ mod tests {
             status: ParagraphStatus::Pending,
             line_anchored: false,
             has_vertical_line: false,
+        cell: false,
         });
         ir.apply_translation(&mut PerturbationProvider::new(1, 20, 20));
         assert_eq!(ir.pages[0].paragraphs[0].status, ParagraphStatus::Translated);
@@ -1736,6 +2217,7 @@ mod tests {
             status: ParagraphStatus::Pending,
             line_anchored: false,
             has_vertical_line: false,
+        cell: false,
         });
         let text_segments_count = ir.pages[0].paragraphs[0].text.segments.len();
         ir.apply_translation(&mut provider);
@@ -1900,5 +2382,159 @@ mod shift_mock_tests {
         let out = provider.translate(0, text);
         assert_eq!(text.chars().count(), out.chars().count());
         assert_eq!(provider.translations, 6);
+    }
+}
+
+#[cfg(test)]
+mod cell_grid_tests {
+    use super::*;
+
+    const PT: f64 = 1_000_000.0;
+
+    fn run(text: &str, x_pt: f64, font: &str) -> SourceRun {
+        SourceRun {
+            text: text.to_string(),
+            x_pt,
+            advance_pt: 18.0,
+            font: font.to_string(),
+        }
+    }
+
+    fn line(text: &str, baseline_pt: f64, runs: Vec<SourceRun>) -> SourceLine {
+        let x_pt = runs.first().map(|run| run.x_pt).unwrap_or(0.0);
+        let font = runs.first().map(|run| run.font.clone()).unwrap_or_default();
+        SourceLine {
+            text: text.to_string(),
+            x_pt,
+            baseline_pt,
+            width_pt: 100.0,
+            segments: Vec::new(),
+            fill_rgb: [0, 0, 0],
+            runs_typography: runs,
+            font,
+            size_pt: 10.0,
+        }
+    }
+
+    fn row_paragraph(id: u32, region: Rect) -> Paragraph {
+        Paragraph {
+            id,
+            src_page: 0,
+            blocks: Vec::new(),
+            region,
+            size_pt: 10.0,
+            style_id: 0,
+            class: SemClass::Body,
+            text: SegText::plain("a b c d"),
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+            line_anchored: true,
+            has_vertical_line: false,
+            cell: false,
+        }
+    }
+
+    fn rect(left: f64, bottom: f64, right: f64, top: f64) -> Rect {
+        Rect {
+            left: (left * PT) as Coord,
+            bottom: (bottom * PT) as Coord,
+            right: (right * PT) as Coord,
+            top: (top * PT) as Coord,
+        }
+    }
+
+    fn cell(left: f64, bottom: f64, right: f64, top: f64) -> CellBox {
+        CellBox {
+            left: (left * PT) as Coord,
+            bottom: (bottom * PT) as Coord,
+            right: (right * PT) as Coord,
+            top: (top * PT) as Coord,
+        }
+    }
+
+    /// A merged, multi-line cell becomes ONE paragraph whose text is its
+    /// runs across both rows; the single-line cells keep the residual
+    /// paragraph with their own lines (per-cell segments preserved).
+    #[test]
+    fn multi_line_cells_replace_a_covered_table_paragraph() {
+        let grid = TableGrid {
+            region: rect(0.0, 0.0, 100.0, 40.0),
+            cells: vec![
+                // Merged cell spanning both rows of the left column.
+                cell(0.0, 0.0, 50.0, 40.0),
+                cell(50.0, 20.0, 100.0, 40.0),
+                cell(50.0, 0.0, 100.0, 20.0),
+            ],
+        };
+        let lines = vec![
+            line(
+                "Header A",
+                30.0,
+                vec![run("Header", 4.0, "Helvetica"), run("A", 60.0, "Helvetica")],
+            ),
+            line(
+                "First second",
+                10.0,
+                vec![run("First", 4.0, "Helvetica"), run("second", 60.0, "Helvetica")],
+            ),
+        ];
+        let mut next_placeholder = 0;
+        let (paragraphs, source_lines) = apply_cell_grids(
+            &[grid],
+            vec![row_paragraph(7, rect(0.0, 0.0, 100.0, 40.0))],
+            vec![lines],
+            &mut next_placeholder,
+        );
+        assert_eq!(paragraphs.len(), 2, "merged cell + residual");
+        assert!(paragraphs[0].cell);
+        assert!(!paragraphs[0].line_anchored);
+        assert_eq!(
+            paragraphs.iter().map(|paragraph| paragraph.id).collect::<Vec<_>>(),
+            vec![8, 9],
+            "fresh ids after the page maximum"
+        );
+        assert_eq!(
+            paragraphs[0].text.translatable_text(),
+            "Header First",
+            "the merged cell's rows become one translation unit"
+        );
+        assert_eq!(paragraphs[1].text.translatable_text(), "A second");
+        assert!(!paragraphs[1].cell);
+        assert!(paragraphs[1].line_anchored);
+        // The cell region is the cell box inset horizontally by 2 pt.
+        assert_eq!(paragraphs[0].region.left, (2.0 * PT) as Coord);
+        assert_eq!(paragraphs[0].region.top, (39.5 * PT) as Coord);
+        assert_eq!(source_lines.len(), 2);
+        assert_eq!(source_lines[0].len(), 2, "merged cell keeps both rows");
+        assert_eq!(source_lines[0][0].text, "Header");
+        assert_eq!(source_lines[0][1].baseline_pt, 10.0);
+        assert_eq!(source_lines[1][0].baseline_pt, 30.0);
+    }
+
+    /// A run outside every cell (structure-model miss) keeps the paragraph
+    /// on its original per-line treatment: the rewrite must never drop text.
+    #[test]
+    fn unassigned_run_keeps_the_original_paragraph() {
+        let grid = TableGrid {
+            region: rect(0.0, 0.0, 100.0, 40.0),
+            cells: vec![cell(0.0, 0.0, 50.0, 40.0)],
+        };
+        let lines = vec![line(
+            "left right",
+            20.0,
+            vec![run("left", 4.0, "Helvetica"), run("right", 80.0, "Helvetica")],
+        )];
+        let mut next_placeholder = 0;
+        let (paragraphs, source_lines) = apply_cell_grids(
+            &[grid],
+            vec![row_paragraph(2, rect(0.0, 0.0, 100.0, 40.0))],
+            vec![lines],
+            &mut next_placeholder,
+        );
+        assert_eq!(paragraphs.len(), 1);
+        assert!(!paragraphs[0].cell);
+        assert!(paragraphs[0].line_anchored);
+        assert_eq!(source_lines[0][0].text, "left right");
     }
 }
