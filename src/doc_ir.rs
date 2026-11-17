@@ -370,7 +370,8 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
             Some(span)
                 if span.bold == bold
                     && span.italic == italic
-                    && span.fill_rgb == run.fill_rgb =>
+                    && span.fill_rgb == run.fill_rgb
+                    && span.font == run.font =>
             {
                 span.end = end;
             }
@@ -380,6 +381,7 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
                 bold,
                 italic,
                 fill_rgb: run.fill_rgb,
+                font: run.font.clone(),
             }),
         }
     }
@@ -391,6 +393,7 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
         span.bold == spans[0].bold
             && span.italic == spans[0].italic
             && span.fill_rgb == spans[0].fill_rgb
+            && span.font == spans[0].font
     }) {
         return None;
     }
@@ -699,7 +702,7 @@ pub struct SourceGlyph {
 /// inside an otherwise regular line (headings with emphasis, reference
 /// titles, defined terms).  Translated lines re-emit the span in the bold
 /// companion / synthetic oblique so the emphasis survives translation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SourceStyleSpan {
     pub start: u32,
     pub end: u32,
@@ -708,6 +711,11 @@ pub struct SourceStyleSpan {
     /// sRGB fill of the span (inline colour, e.g. link text).
     #[serde(default)]
     pub fill_rgb: [u8; 3],
+    /// The run's font base name.  Inline MATH inside prose keeps this face
+    /// on the translated line (an italic math `f` must not become an
+    /// upright output-font letter).
+    #[serde(default)]
+    pub font: String,
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
