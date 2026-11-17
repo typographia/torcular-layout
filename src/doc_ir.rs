@@ -507,9 +507,10 @@ struct FlatLine<'a> {
     vertical: bool,
     /// The line carries a run gap of ≥ 2 em (a table row's cell padding).
     row_like: bool,
-    /// (text, origin.x, advance.x) of the line's non-whitespace runs,
-    /// unsorted — the raw material for cell-sized segments.
-    runs: Vec<(String, crate::Coord, crate::Coord)>,
+    /// (text, font base name, origin.x, advance.x) of the line's
+    /// non-whitespace runs, unsorted — the raw material for cell-sized
+    /// segments and verbatim run emission.
+    runs: Vec<(String, String, crate::Coord, crate::Coord)>,
 }
 
 /// One cell-sized segment of a source line: the runs between "large"
@@ -522,6 +523,19 @@ pub struct SourceSeg {
     /// Segment-left x and ink width, in points (page space).
     pub x_pt: f64,
     pub width_pt: f64,
+}
+
+/// One run-shaped piece of a source line: the text between font changes,
+/// with its own anchor and font.  Verbatim re-emission emits these
+/// pieces independently, so a line mixing fonts (CJK prose with math
+/// glyphs) keeps every piece in the font that can encode it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceRun {
+    pub text: String,
+    /// Run-left x, in points (page space).
+    pub x_pt: f64,
+    /// The run's font base name.
+    pub font: String,
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
@@ -545,6 +559,9 @@ pub struct SourceLine {
     /// The source font's resource name (page /Resources /Font key).
     pub font: String,
     pub size_pt: f64,
+    /// Run-shaped pieces (per-font text + anchor) for verbatim
+    /// re-emission; empty when the runs were not captured.
+    pub runs_typography: Vec<SourceRun>,
 }
 
 /// Detects vertical text columns from the x-projection of line boxes.
@@ -694,7 +711,14 @@ pub fn build_paragraphs_full(
                 runs: runs
                     .iter()
                     .filter(|run| !run.text.trim().is_empty())
-                    .map(|run| (run.text.clone(), run.origin.x, run.advance.x))
+                    .map(|run| {
+                        (
+                            run.text.clone(),
+                            run.font.to_string(),
+                            run.origin.x,
+                            run.advance.x,
+                        )
+                    })
                     .collect(),
             });
         }
@@ -843,11 +867,11 @@ pub fn build_paragraphs_full(
                     // split where the inter-run gap reaches two em (cell
                     // padding), join closer runs, inserting a space for
                     // word-sized gaps so prose words stay separate.
-                    let mut sorted: Vec<&(String, crate::Coord, crate::Coord)> =
+                    let mut sorted: Vec<&(String, String, crate::Coord, crate::Coord)> =
                         line.runs.iter().collect();
-                    sorted.sort_by_key(|(_, x, _)| *x);
+                    sorted.sort_by_key(|(_, _, x, _)| *x);
                     let mut merged: Vec<(String, crate::Coord, crate::Coord)> = Vec::new();
-                    for (text, x, advance) in sorted {
+                    for (text, _, x, advance) in sorted {
                         match merged.last_mut() {
                             Some((seg_text, seg_x, seg_w))
                                 if x - (*seg_x + *seg_w) < two_em =>
@@ -873,6 +897,15 @@ pub fn build_paragraphs_full(
                         // Plain prose line: whole-line emission.
                         segments.clear();
                     }
+                    let runs_typography = line
+                        .runs
+                        .iter()
+                        .map(|(text, font, x, advance)| SourceRun {
+                            text: text.clone(),
+                            x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                            font: font.clone(),
+                        })
+                        .collect();
                     SourceLine {
                         text: line.text.to_string(),
                         x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
@@ -880,6 +913,7 @@ pub fn build_paragraphs_full(
                         width_pt: (line.bbox.right - line.bbox.left) as f64
                             / MICRO_POINTS_PER_POINT as f64,
                         segments,
+                        runs_typography,
                         font: line.font.clone(),
                         size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
                     }
