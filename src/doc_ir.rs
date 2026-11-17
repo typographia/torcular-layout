@@ -366,6 +366,28 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
         let end = text.chars().count() as u32;
         let bold = font_name_is_bold(&run.font);
         let italic = font_name_is_italic(&run.font);
+        let glyphs: Vec<SourceGlyph> = {
+            let concatenated: String = run.glyphs.iter().map(|(text, ..)| text.as_str()).collect();
+            // Synthetic spaces inserted between glyphs are positioning-only:
+            // the glyph replay reproduces them through the TJ numbers, so a
+            // whitespace-only difference still maps one-to-one.
+            let strip = |value: &str| -> String {
+                value.chars().filter(|ch| !ch.is_whitespace()).collect()
+            };
+            if strip(&concatenated) == strip(&run.text) {
+                run.glyphs
+                    .iter()
+                    .map(|(text, x, y, advance)| SourceGlyph {
+                        text: text.clone(),
+                        x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                        y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
+                        advance_pt: *advance as f64 / MICRO_POINTS_PER_POINT as f64,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
         match spans.last_mut() {
             Some(span)
                 if span.bold == bold
@@ -374,6 +396,11 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
                     && span.font == run.font =>
             {
                 span.end = end;
+                if span.glyphs.is_empty() || glyphs.is_empty() {
+                    span.glyphs.clear();
+                } else {
+                    span.glyphs.extend(glyphs.iter().cloned());
+                }
             }
             _ => spans.push(SourceStyleSpan {
                 start,
@@ -382,6 +409,7 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
                 italic,
                 fill_rgb: run.fill_rgb,
                 font: run.font.clone(),
+                glyphs,
             }),
         }
     }
@@ -716,6 +744,12 @@ pub struct SourceStyleSpan {
     /// upright output-font letter).
     #[serde(default)]
     pub font: String,
+    /// The span's source glyphs (text, x, y, advance).  Inline math replays
+    /// them at their exact positions, so sized variants (braces/parens) and
+    /// kerning match the source; empty when the run text carried synthetic
+    /// spaces and cannot be mapped to glyphs one-to-one.
+    #[serde(default)]
+    pub glyphs: Vec<SourceGlyph>,
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
