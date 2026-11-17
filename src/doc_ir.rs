@@ -393,7 +393,9 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
                 if span.bold == bold
                     && span.italic == italic
                     && span.fill_rgb == run.fill_rgb
-                    && span.font == run.font =>
+                    && span.font == run.font
+                    && (span.size_pt - run.size as f64 / MICRO_POINTS_PER_POINT as f64).abs()
+                        < 0.05 =>
             {
                 span.end = end;
                 if span.glyphs.is_empty() || glyphs.is_empty() {
@@ -409,21 +411,23 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
                 italic,
                 fill_rgb: run.fill_rgb,
                 font: run.font.clone(),
+                size_pt: run.size as f64 / MICRO_POINTS_PER_POINT as f64,
                 glyphs,
             }),
         }
     }
-    if spans.len() < 2 {
-        return None;
-    }
-    // Uniform style: the line-level flags cover it.
+    // `text` is authoritative even for uniform lines: it inserts the
+    // synthetic spaces the extractor may have missed between runs, and the
+    // word slots use the same gap rule, so their token counts agree by
+    // construction.  A uniform line just carries no inline spans.
     if spans.iter().all(|span| {
         span.bold == spans[0].bold
             && span.italic == spans[0].italic
             && span.fill_rgb == spans[0].fill_rgb
             && span.font == spans[0].font
+            && (span.size_pt - spans[0].size_pt).abs() < 0.05
     }) {
-        return None;
+        spans.clear();
     }
     Some((text, spans))
 }
@@ -657,7 +661,7 @@ impl SourceLine {
     /// inline spans exist (span indices index exactly this string), the
     /// plain line text otherwise.
     pub fn translation_text(&self) -> &str {
-        if self.style_spans.is_empty() {
+        if self.span_text.is_empty() {
             &self.text
         } else {
             &self.span_text
@@ -711,6 +715,35 @@ pub struct SourceRun {
     pub fill_rgb: [u8; 3],
 }
 
+/// One word slot of a source line: the word's left x and ink width.  A
+/// word-preserving translation (the saturation mock, or an MT that keeps
+/// the token count) is placed word-by-word at these slots, so word STARTS
+/// and word widths mirror the source instead of only the line's ends.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceWord {
+    pub text: String,
+    pub x_pt: f64,
+    pub width_pt: f64,
+    /// Style of the word's first glyph (a superscript word carries the
+    /// superscript run's face and size, not the line's).
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub fill_rgb: [u8; 3],
+    #[serde(default)]
+    pub font: String,
+    #[serde(default)]
+    pub size_pt: f64,
+    /// The word spans more than one style (e.g. an italic suffix glued to
+    /// an upright word): it cannot be placed as one styled token.
+    #[serde(default)]
+    pub mixed: bool,
+    #[serde(default)]
+    pub glyphs: Vec<SourceGlyph>,
+}
+
 /// One glyph of a source run: its text and its exact page position.  The
 /// verbatim writer replays these glyph by glyph, so intra-run kerning, the
 /// source's own glyph order and off-baseline glyphs (formula subscripts)
@@ -744,6 +777,9 @@ pub struct SourceStyleSpan {
     /// upright output-font letter).
     #[serde(default)]
     pub font: String,
+    /// The run's font size in points (superscripts differ from the line).
+    #[serde(default)]
+    pub size_pt: f64,
     /// The span's source glyphs (text, x, y, advance).  Inline math replays
     /// them at their exact positions, so sized variants (braces/parens) and
     /// kerning match the source; empty when the run text carried synthetic
@@ -781,6 +817,10 @@ pub struct SourceLine {
     /// line is uniformly styled — the line-level flags handle it).
     #[serde(default)]
     pub style_spans: Vec<SourceStyleSpan>,
+    /// Word slots derived from the run gaps (empty when the run split and
+    /// the whitespace split disagree — no word anchoring then).
+    #[serde(default)]
+    pub words: Vec<SourceWord>,
     pub size_pt: f64,
     /// sRGB fill of the line's first run (style continuation).
     pub fill_rgb: [u8; 3],
@@ -1198,6 +1238,87 @@ pub fn build_paragraphs_full(
                         Some((text, spans)) => (text, spans),
                         None => (String::new(), Vec::new()),
                     };
+                    // Word slots from the GLYPH stream: a run can span
+                    // several words, so the boundary is a >= 0.2 em gap
+                    // between consecutive glyphs (or a whitespace glyph).
+                    // The token count is checked against the merged text's
+                    // whitespace split; only a matching split is usable for
+                    // word-for-word placement.
+                    let words: Vec<SourceWord> = {
+                        let word_gap = size_m / 5;
+                        // Each glyph remembers the run it came from: the word
+                        // slot then carries that run's face/size/colour, so a
+                        // superscript word is replayed in CMR8 at 8 pt while
+                        // the surrounding prose uses the output font.
+                        let mut glyphs: Vec<(&(String, Coord, Coord, Coord), &FlatRun)> = line
+                            .runs
+                            .iter()
+                            .flat_map(|run| run.glyphs.iter().map(move |glyph| (glyph, run)))
+                            .collect();
+                        glyphs.sort_by_key(|((_, x, _, _), _)| *x);
+                        let mut words: Vec<SourceWord> = Vec::new();
+                        let mut current_end: Option<Coord> = None;
+                        for ((text, x, y, advance), run) in glyphs {
+                            if text.chars().all(char::is_whitespace) {
+                                current_end = None;
+                                continue;
+                            }
+                            let size_pt = run.size as f64 / MICRO_POINTS_PER_POINT as f64;
+                            let extends = current_end.is_some_and(|end| *x - end < word_gap);
+                            match words.last_mut() {
+                                Some(word) if extends => {
+                                    if word.bold != font_name_is_bold(&run.font)
+                                        || word.italic != font_name_is_italic(&run.font)
+                                        || word.fill_rgb != run.fill_rgb
+                                        || word.font != run.font
+                                        || (word.size_pt - size_pt).abs() >= 0.05
+                                    {
+                                        word.mixed = true;
+                                    }
+                                    word.text.push_str(text);
+                                    let start_x = (word.x_pt * MICRO_POINTS_PER_POINT as f64)
+                                        as Coord;
+                                    word.width_pt = (*x + *advance - start_x) as f64
+                                        / MICRO_POINTS_PER_POINT as f64;
+                                    word.glyphs.push(SourceGlyph {
+                                        text: text.clone(),
+                                        x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                                        y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
+                                        advance_pt: *advance as f64
+                                            / MICRO_POINTS_PER_POINT as f64,
+                                    });
+                                }
+                                _ => words.push(SourceWord {
+                                    text: text.clone(),
+                                    x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                                    width_pt: *advance as f64
+                                        / MICRO_POINTS_PER_POINT as f64,
+                                    bold: font_name_is_bold(&run.font),
+                                    italic: font_name_is_italic(&run.font),
+                                    fill_rgb: run.fill_rgb,
+                                    font: run.font.clone(),
+                                    size_pt,
+                                    mixed: false,
+                                    glyphs: vec![SourceGlyph {
+                                        text: text.clone(),
+                                        x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                                        y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
+                                        advance_pt: *advance as f64
+                                            / MICRO_POINTS_PER_POINT as f64,
+                                    }],
+                                }),
+                            }
+                            current_end = Some(*x + *advance);
+                        }
+                        words
+                    };
+                    let words = if !span_text.is_empty()
+                        && words.len() == span_text.split_whitespace().count()
+                    {
+                        words
+                    } else {
+                        Vec::new()
+                    };
                     SourceLine {
                         text: line.text.to_string(),
                         x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
@@ -1210,6 +1331,7 @@ pub fn build_paragraphs_full(
                         font: line.font.clone(),
                         span_text,
                         style_spans,
+                        words,
                         size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
                     }
                 })
@@ -1305,7 +1427,54 @@ pub fn protected_spans(text: &str) -> Vec<(u32, u32)> {
             }
         }
     }
+    // Symbols are notation, not language: bullets, arrows, geometric shapes
+    // and box-drawing characters stay byte-identical.  A translation that
+    // "shifts" a bullet produces a character the output font cannot even
+    // paint (U+2022 -> U+2023), which used to silently drop the bullet.
+    let mut index = 0usize;
+    while index < chars.len() {
+        if !keep_symbol_char(chars[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && keep_symbol_char(chars[index]) {
+            index += 1;
+        }
+        let start_u32 = start as u32;
+        let end_u32 = index as u32;
+        // Skip when the range is already covered by a protected token.
+        if spans
+            .iter()
+            .any(|&(span_start, span_end)| span_start <= start_u32 && end_u32 <= span_end)
+        {
+            continue;
+        }
+        match spans.last_mut() {
+            Some(last) if last.1 >= start_u32 => last.1 = end_u32,
+            _ => spans.push((start_u32, end_u32)),
+        }
+    }
+    spans.sort_unstable();
     spans
+}
+
+/// Characters that are notation rather than language: bullets, arrows,
+/// geometric shapes and box-drawing pieces.  They must never be translated.
+fn keep_symbol_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00B7
+            | 0x2022
+            | 0x2023
+            | 0x2043
+            | 0x2219
+            | 0x2190..=0x21FF
+            | 0x2500..=0x257F
+            | 0x25A0..=0x25FF
+            | 0x2600..=0x27BF
+            | 0x2B00..=0x2BFF
+    )
 }
 
 /// One table cell rectangle, in page micro-points.  Produced by an external
@@ -1834,6 +2003,7 @@ pub fn apply_cell_grids(
                     font: first_font,
                     span_text: String::new(),
                     style_spans: Vec::new(),
+                    words: Vec::new(),
                     size_pt: run_size,
                 });
             }
@@ -1989,6 +2159,7 @@ pub fn apply_cell_grids(
                     font: first.font.clone(),
                     span_text: String::new(),
                     style_spans: Vec::new(),
+                    words: Vec::new(),
                     size_pt: run_size,
                 });
             }
@@ -3021,6 +3192,7 @@ mod cell_grid_tests {
             font,
             span_text: String::new(),
             style_spans: Vec::new(),
+            words: Vec::new(),
             size_pt: 10.0,
         }
     }
@@ -3190,7 +3362,13 @@ mod style_span_tests {
             run("all ", 0, 20_000_000, "Helvetica"),
             run("regular", 22_000_000, 30_000_000, "Helvetica"),
         ];
-        assert!(styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).is_none());
+        // The merged text is authoritative even for a uniform line (the
+        // word slots split it at the same gap rule); a uniform line simply
+        // carries no inline style spans.
+        let (text, spans) =
+            styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("merged text");
+        assert_eq!(text, "all regular");
+        assert!(spans.is_empty());
     }
 
     #[test]
@@ -3252,6 +3430,13 @@ mod protected_tests {
             vec!["lena.strobl@umu.se"]
         );
         assert_eq!(spans("arXiv:2411.05007"), vec!["arXiv:2411.05007"]);
+    }
+
+    #[test]
+    fn bullets_and_symbols_are_protected() {
+        assert_eq!(spans("• The CPU has cores"), vec!["•"]);
+        assert_eq!(spans("a → b"), vec!["→"]);
+        assert_eq!(spans("x ■ y"), vec!["■"]);
     }
 
     #[test]
