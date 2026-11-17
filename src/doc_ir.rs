@@ -736,6 +736,10 @@ pub struct SourceWord {
     pub font: String,
     #[serde(default)]
     pub size_pt: f64,
+    /// The word's baseline in points (a raised table header or a
+    /// superscript word differs from the line baseline).
+    #[serde(default)]
+    pub baseline_pt: f64,
     /// The word spans more than one style (e.g. an italic suffix glued to
     /// an upright word): it cannot be placed as one styled token.
     #[serde(default)]
@@ -1284,6 +1288,7 @@ pub fn build_paragraphs_full(
                             for &(token_start, token_end) in &tokens {
                                 let mut word_glyphs: Vec<SourceGlyph> = Vec::new();
                                 let mut first_x: Option<Coord> = None;
+                                let mut first_y: Option<Coord> = None;
                                 let mut last_end: Coord = 0;
                                 let mut first_run: Option<&FlatRun> = None;
                                 let mut mixed = false;
@@ -1330,7 +1335,16 @@ pub fn build_paragraphs_full(
                                         }
                                     } else {
                                         first_x = Some(*x);
+                                        first_y = Some(*y);
                                         first_run = Some(run);
+                                    }
+                                    if let Some(y0) = first_y {
+                                        if (*y - y0).abs() as f64
+                                            / MICRO_POINTS_PER_POINT as f64
+                                            >= 0.5
+                                        {
+                                            mixed = true;
+                                        }
                                     }
                                     word_glyphs.push(SourceGlyph {
                                         text: text.clone(),
@@ -1367,6 +1381,8 @@ pub fn build_paragraphs_full(
                                     fill_rgb: run.fill_rgb,
                                     font: run.font.clone(),
                                     size_pt: run.size as f64 / MICRO_POINTS_PER_POINT as f64,
+                                    baseline_pt: first_y.unwrap_or(run.baseline) as f64
+                                        / MICRO_POINTS_PER_POINT as f64,
                                     mixed,
                                     glyphs: word_glyphs,
                                 });
