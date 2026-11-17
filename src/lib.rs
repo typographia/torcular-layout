@@ -170,7 +170,7 @@ impl Default for PageBox {
 
 pub mod doc_ir;
 
-pub use doc_ir::{apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, Association, CellBox, DocIr, FitResult, MockZhProvider, Paragraph, ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceStyleSpan, PageRules, grid_from_rules, grid_from_rules_and_text, TableGrid, TranslationProvider, SourceLine};
+pub use doc_ir::{apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, Association, CellBox, DocIr, FitResult, MockZhProvider, Paragraph, ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceStyleSpan, PageRules, grid_from_rules, grid_from_rules_and_text, protected_spans, TableGrid, TranslationProvider, SourceLine};
 
 #[cfg(feature = "pdfjs-bidi")]
 pub mod pdfjs_bidi;

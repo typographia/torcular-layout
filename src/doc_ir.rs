@@ -1244,6 +1244,70 @@ pub fn build_paragraphs_full(
     (paragraphs, styles, paragraph_lines)
 }
 
+/// Character ranges (start, end) of tokens that must NEVER be translated:
+/// URLs, DOIs, e-mail addresses and arXiv identifiers.  They are data, not
+/// language — a translation provider would corrupt them, and a reader must
+/// keep them byte-identical.
+pub fn protected_spans(text: &str) -> Vec<(u32, u32)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].is_whitespace() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        let raw: String = chars[start..index].iter().collect();
+        // Trailing punctuation stays outside the protected span.
+        let trimmed = raw.trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                ',' | '.' | ';' | ':' | ')' | ']' | '}' | '!' | '?' | '\'' | '"'
+            )
+        });
+        // Leading opening punctuation is not part of the token either.
+        let leading: String = trimmed
+            .trim_start_matches(|ch: char| matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"'))
+            .to_string();
+        if leading.is_empty() {
+            continue;
+        }
+        let lower = leading.to_ascii_lowercase();
+        let bare_doi = if let Some(rest) = lower.strip_prefix("10.") {
+            let digits: usize = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .count();
+            digits >= 4 && leading.contains('/')
+        } else {
+            false
+        };
+        let looks_protected = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("www.")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("doi:")
+            || lower.starts_with("arxiv:")
+            || bare_doi
+            || (leading.contains('@') && leading.contains('.'));
+        if looks_protected {
+            let lead_offset = trimmed.len() - leading.len();
+            let start_u32 = (start + lead_offset) as u32;
+            let end_u32 = start_u32 + leading.chars().count() as u32;
+            match spans.last_mut() {
+                Some(last) if last.1 >= start_u32 => last.1 = end_u32,
+                _ => spans.push((start_u32, end_u32)),
+            }
+        }
+    }
+    spans
+}
+
 /// One table cell rectangle, in page micro-points.  Produced by an external
 /// table-structure model (SLANet-plus via `tools/slanet-cells.py`); the
 /// engine never runs the model itself.
@@ -3153,5 +3217,46 @@ mod style_span_tests {
         ];
         let (_, spans) = styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("mixed styles");
         assert!(spans[1].italic);
+    }
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::protected_spans;
+
+    fn spans(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        protected_spans(text)
+            .into_iter()
+            .map(|(start, end)| chars[start as usize..end as usize].iter().collect())
+            .collect()
+    }
+
+    #[test]
+    fn urls_dois_emails_arxiv_are_protected() {
+        assert_eq!(
+            spans("see https://example.com/a?b=1, then."),
+            vec!["https://example.com/a?b=1"]
+        );
+        assert_eq!(spans("at www.example.org."), vec!["www.example.org"]);
+        assert_eq!(
+            spans("doi:10.1109/SIPS.2009.5336225."),
+            vec!["doi:10.1109/SIPS.2009.5336225"]
+        );
+        assert_eq!(
+            spans("(10.1145/2744769.2747938)"),
+            vec!["10.1145/2744769.2747938"]
+        );
+        assert_eq!(
+            spans("mail lena.strobl@umu.se please"),
+            vec!["lena.strobl@umu.se"]
+        );
+        assert_eq!(spans("arXiv:2411.05007"), vec!["arXiv:2411.05007"]);
+    }
+
+    #[test]
+    fn prose_and_numbers_are_not_protected() {
+        assert!(spans("plain prose with 2024 and 10.5 values").is_empty());
+        assert!(spans("Section 2.1 explains it").is_empty());
     }
 }
