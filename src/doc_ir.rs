@@ -483,6 +483,12 @@ fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt
     let height = page_height.max(1);
     let top_band = block_bbox.top >= height - height / 8;
     let bottom_band = block_bbox.bottom <= height / 8;
+    // Figure-internal text: a mockup/diagram drawn at a fraction of the
+    // body size.  Kept verbatim in place (untranslated) — re-flowing it
+    // would scatter the figure's labels across the page.
+    if body_mode > 0.0 && size_pt > 0.0 && size_pt * 4.0 < body_mode * 3.0 {
+        return SemClass::Abandon;
+    }
     if line_count == 1 && char_count <= 120 {
         if top_band {
             return SemClass::Header;
@@ -765,8 +771,24 @@ pub fn build_paragraphs_full(
             let join = match current.last() {
                 Some(previous) => {
                     let gap = previous.baseline - line.baseline;
-                    let height = (previous.bbox.top - previous.bbox.bottom).max(line.bbox.top - line.bbox.bottom).max(1);
-                    gap > 0 && gap <= height * 8 / 5 && line.bbox.right > previous.bbox.left && line.bbox.left < previous.bbox.right
+                    let height = (previous.bbox.top - previous.bbox.bottom)
+                        .max(line.bbox.top - line.bbox.bottom)
+                        .max(1);
+                    // Font-size similarity: figure-internal text (a mockup
+                    // drawn at a fraction of the body size) must never join
+                    // body lines even when the baselines are adjacent — the
+                    // joined paragraph re-flows the mockup text across the
+                    // whole page and every original position is lost.
+                    let size_close = {
+                        let (a, b) = (previous.size.max(1), line.size.max(1));
+                        let ratio = if a > b { a * 4 / b } else { b * 4 / a };
+                        ratio >= 3
+                    };
+                    gap > 0
+                        && size_close
+                        && gap <= height * 8 / 5
+                        && line.bbox.right > previous.bbox.left
+                        && line.bbox.left < previous.bbox.right
                 }
                 None => true,
             };
