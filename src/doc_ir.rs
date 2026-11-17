@@ -1245,70 +1245,135 @@ pub fn build_paragraphs_full(
                     // whitespace split; only a matching split is usable for
                     // word-for-word placement.
                     let words: Vec<SourceWord> = {
-                        let word_gap = size_m / 5;
-                        // Each glyph remembers the run it came from: the word
-                        // slot then carries that run's face/size/colour, so a
-                        // superscript word is replayed in CMR8 at 8 pt while
-                        // the surrounding prose uses the output font.
                         let mut glyphs: Vec<(&(String, Coord, Coord, Coord), &FlatRun)> = line
                             .runs
                             .iter()
                             .flat_map(|run| run.glyphs.iter().map(move |glyph| (glyph, run)))
                             .collect();
                         glyphs.sort_by_key(|((_, x, _, _), _)| *x);
+                        // Token boundaries come from the merged TEXT, not a
+                        // gap heuristic: a run text can carry a trailing
+                        // space ("interferometry " before a period) that
+                        // the glyph stream never paints, and the old glyph
+                        // gap merged those two tokens.  The glyph stream's
+                        // whitespace-stripped text must equal the merged
+                        // text's; then each span-text token maps to a
+                        // contiguous glyph slice.
+                        let stripped: String = glyphs
+                            .iter()
+                            .flat_map(|((text, ..), _)| {
+                                text.chars().filter(|ch| !ch.is_whitespace())
+                            })
+                            .collect();
+                        let expected: String = span_text
+                            .chars()
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect();
                         let mut words: Vec<SourceWord> = Vec::new();
-                        let mut current_end: Option<Coord> = None;
-                        for ((text, x, y, advance), run) in glyphs {
-                            if text.chars().all(char::is_whitespace) {
-                                current_end = None;
-                                continue;
+                        if !span_text.is_empty() && stripped == expected {
+                            let mut tokens: Vec<(usize, usize)> = Vec::new();
+                            let mut offset = 0usize;
+                            for token in span_text.split_whitespace() {
+                                let len = token.chars().count();
+                                tokens.push((offset, offset + len));
+                                offset += len;
                             }
-                            let size_pt = run.size as f64 / MICRO_POINTS_PER_POINT as f64;
-                            let extends = current_end.is_some_and(|end| *x - end < word_gap);
-                            match words.last_mut() {
-                                Some(word) if extends => {
-                                    if word.bold != font_name_is_bold(&run.font)
-                                        || word.italic != font_name_is_italic(&run.font)
-                                        || word.fill_rgb != run.fill_rgb
-                                        || word.font != run.font
-                                        || (word.size_pt - size_pt).abs() >= 0.05
-                                    {
-                                        word.mixed = true;
+                            let mut glyph_index = 0usize;
+                            let mut consumed = 0usize;
+                            let mut ok = true;
+                            for &(token_start, token_end) in &tokens {
+                                let mut word_glyphs: Vec<SourceGlyph> = Vec::new();
+                                let mut first_x: Option<Coord> = None;
+                                let mut last_end: Coord = 0;
+                                let mut first_run: Option<&FlatRun> = None;
+                                let mut mixed = false;
+                                while glyph_index < glyphs.len() {
+                                    let ((text, x, y, advance), run) = glyphs[glyph_index];
+                                    let len = text
+                                        .chars()
+                                        .filter(|ch| !ch.is_whitespace())
+                                        .count();
+                                    if len == 0 {
+                                        glyph_index += 1;
+                                        continue;
                                     }
-                                    word.text.push_str(text);
-                                    let start_x = (word.x_pt * MICRO_POINTS_PER_POINT as f64)
-                                        as Coord;
-                                    word.width_pt = (*x + *advance - start_x) as f64
-                                        / MICRO_POINTS_PER_POINT as f64;
-                                    word.glyphs.push(SourceGlyph {
+                                    let glyph_start = consumed;
+                                    let glyph_end = consumed + len;
+                                    if glyph_end <= token_start {
+                                        consumed = glyph_end;
+                                        glyph_index += 1;
+                                        continue;
+                                    }
+                                    if glyph_start >= token_end {
+                                        break;
+                                    }
+                                    // A glyph cannot straddle a token
+                                    // boundary: fall back to no word slots
+                                    // rather than mis-assigning ink.
+                                    if glyph_start < token_start || glyph_end > token_end {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if let Some(reference) = first_run {
+                                        if !mixed
+                                            && (font_name_is_bold(&reference.font)
+                                                != font_name_is_bold(&run.font)
+                                                || font_name_is_italic(&reference.font)
+                                                    != font_name_is_italic(&run.font)
+                                                || reference.fill_rgb != run.fill_rgb
+                                                || reference.font != run.font
+                                                || (reference.size - run.size).abs() as f64
+                                                    / MICRO_POINTS_PER_POINT as f64
+                                                    >= 0.05)
+                                        {
+                                            mixed = true;
+                                        }
+                                    } else {
+                                        first_x = Some(*x);
+                                        first_run = Some(run);
+                                    }
+                                    word_glyphs.push(SourceGlyph {
                                         text: text.clone(),
                                         x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
                                         y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
                                         advance_pt: *advance as f64
                                             / MICRO_POINTS_PER_POINT as f64,
                                     });
+                                    last_end = *x + *advance;
+                                    consumed = glyph_end;
+                                    glyph_index += 1;
+                                    if glyph_end >= token_end {
+                                        break;
+                                    }
                                 }
-                                _ => words.push(SourceWord {
-                                    text: text.clone(),
-                                    x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
-                                    width_pt: *advance as f64
+                                if !ok {
+                                    break;
+                                }
+                                let (Some(first_x), Some(run)) = (first_x, first_run) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let text: String = word_glyphs
+                                    .iter()
+                                    .map(|glyph| glyph.text.as_str())
+                                    .collect();
+                                words.push(SourceWord {
+                                    text,
+                                    x_pt: first_x as f64 / MICRO_POINTS_PER_POINT as f64,
+                                    width_pt: (last_end - first_x) as f64
                                         / MICRO_POINTS_PER_POINT as f64,
                                     bold: font_name_is_bold(&run.font),
                                     italic: font_name_is_italic(&run.font),
                                     fill_rgb: run.fill_rgb,
                                     font: run.font.clone(),
-                                    size_pt,
-                                    mixed: false,
-                                    glyphs: vec![SourceGlyph {
-                                        text: text.clone(),
-                                        x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
-                                        y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
-                                        advance_pt: *advance as f64
-                                            / MICRO_POINTS_PER_POINT as f64,
-                                    }],
-                                }),
+                                    size_pt: run.size as f64 / MICRO_POINTS_PER_POINT as f64,
+                                    mixed,
+                                    glyphs: word_glyphs,
+                                });
                             }
-                            current_end = Some(*x + *advance);
+                            if !ok {
+                                words.clear();
+                            }
                         }
                         words
                     };
