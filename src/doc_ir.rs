@@ -627,6 +627,8 @@ struct FlatLine<'a> {
     size: crate::Coord,
     font: String,
     vertical: bool,
+    /// Text-axis orientation in degrees (0/90/180/270).
+    orientation: i32,
     /// sRGB fill of the line's first run (style continuation).
     fill_rgb: [u8; 3],
     /// The line carries a run gap of ≥ 2 em (a table row's cell padding).
@@ -825,6 +827,10 @@ pub struct SourceLine {
     /// the whitespace split disagree — no word anchoring then).
     #[serde(default)]
     pub words: Vec<SourceWord>,
+    /// Text-axis orientation in degrees (0/90/180/270); rotated lines are
+    /// emitted with a rotated text matrix at their source origin.
+    #[serde(default)]
+    pub orientation_deg: i32,
     pub size_pt: f64,
     /// sRGB fill of the line's first run (style continuation).
     pub fill_rgb: [u8; 3],
@@ -973,6 +979,7 @@ pub fn build_paragraphs_full(
                     .map(|run| run.font.to_string())
                     .unwrap_or_default(),
                 vertical,
+                orientation: runs.first().map(|run| run.orientation).unwrap_or(0),
                 // Row-like: a horizontal line whose runs carry an inter-run
                 // gap of at least two em — the cell padding of a table row
                 // (prose word gaps stay well under one em).
@@ -1413,6 +1420,7 @@ pub fn build_paragraphs_full(
                         span_text,
                         style_spans,
                         words,
+                        orientation_deg: line.orientation,
                         size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
                     }
                 })
@@ -2085,6 +2093,9 @@ pub fn apply_cell_grids(
                     span_text: String::new(),
                     style_spans: Vec::new(),
                     words: Vec::new(),
+                    orientation_deg: source_line
+                        .map(|line| line.orientation_deg)
+                        .unwrap_or(0),
                     size_pt: run_size,
                 });
             }
@@ -2241,6 +2252,9 @@ pub fn apply_cell_grids(
                     span_text: String::new(),
                     style_spans: Vec::new(),
                     words: Vec::new(),
+                    orientation_deg: source_line
+                        .map(|line| line.orientation_deg)
+                        .unwrap_or(0),
                     size_pt: run_size,
                 });
             }
@@ -2896,6 +2910,7 @@ mod tests {
             size: 10 * m,
             font: "F1".to_string(),
             vertical: false,
+            orientation: 0,
             fill_rgb: [0, 0, 0],
             row_like: false,
             runs: Vec::new(),
@@ -3274,6 +3289,7 @@ mod cell_grid_tests {
             span_text: String::new(),
             style_spans: Vec::new(),
             words: Vec::new(),
+            orientation_deg: 0,
             size_pt: 10.0,
         }
     }
