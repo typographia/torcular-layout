@@ -323,6 +323,69 @@ pub struct SourceLineSeed<'a> {
     pub font: &'a str,
 }
 
+/// Whether a font base name marks a bold face (style spans).
+fn font_name_is_bold(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("bold") || name.contains("black") || name.contains("heavy")
+}
+
+/// Whether a font base name marks an italic/oblique face (style spans).
+fn font_name_is_italic(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("italic") || name.contains("oblique") || name.contains("ital")
+}
+
+/// Builds the styled text and inline style spans of one line from its runs.
+/// Returns `(text, spans)` when the line mixes bold/italic faces, `None`
+/// when it is uniformly styled (or has no runs).
+fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceStyleSpan>)> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&FlatRun> = runs
+        .iter()
+        .filter(|run| !run.text.trim().is_empty())
+        .collect();
+    sorted.sort_by_key(|run| run.x);
+    let space_em = size_m / 5;
+    let mut text = String::new();
+    let mut spans: Vec<SourceStyleSpan> = Vec::new();
+    let mut previous_end_x: Option<Coord> = None;
+    for run in sorted {
+        if let Some(end) = previous_end_x {
+            if run.x - end >= space_em
+                && !text.ends_with(char::is_whitespace)
+                && !run.text.starts_with(char::is_whitespace)
+            {
+                text.push(' ');
+            }
+        }
+        previous_end_x = Some(run.x + run.advance);
+        let start = text.chars().count() as u32;
+        text.push_str(&run.text);
+        let end = text.chars().count() as u32;
+        let bold = font_name_is_bold(&run.font);
+        let italic = font_name_is_italic(&run.font);
+        match spans.last_mut() {
+            Some(span) if span.bold == bold && span.italic == italic => span.end = end,
+            _ => spans.push(SourceStyleSpan {
+                start,
+                end,
+                bold,
+                italic,
+            }),
+        }
+    }
+    if spans.len() < 2 {
+        return None;
+    }
+    // Uniform style: the line-level flags cover it.
+    if spans.iter().all(|span| span.bold == spans[0].bold && span.italic == spans[0].italic) {
+        return None;
+    }
+    Some((text, spans))
+}
+
 /// Math typeface name fragments (lowercase substring match on the run
 /// font).  CM*/MathType/MathJax/STIX/AMS symbol faces only carry formula
 /// content in practice; base-14 `Symbol` is excluded because ordinary
@@ -539,6 +602,23 @@ struct FlatRun {
     advance: crate::Coord,
     size: crate::Coord,
     baseline: crate::Coord,
+    /// Per-glyph (text, origin.x, origin.y, advance.x): verbatim re-emission
+    /// replays these exactly, so intra-run kerning and glyph baselines are
+    /// reproduced instead of approximated by the font's advances.
+    glyphs: Vec<(String, crate::Coord, crate::Coord, crate::Coord)>,
+}
+
+impl SourceLine {
+    /// The string a translation provider sees: the styled merged text when
+    /// inline spans exist (span indices index exactly this string), the
+    /// plain line text otherwise.
+    pub fn translation_text(&self) -> &str {
+        if self.style_spans.is_empty() {
+            &self.text
+        } else {
+            &self.span_text
+        }
+    }
 }
 
 /// One cell-sized segment of a source line: the runs between "large"
@@ -579,6 +659,36 @@ pub struct SourceRun {
     pub baseline_pt: f64,
     /// The run's font base name.
     pub font: String,
+    /// Per-glyph positions for exact verbatim replay.
+    #[serde(default)]
+    pub glyphs: Vec<SourceGlyph>,
+}
+
+/// One glyph of a source run: its text and its exact page position.  The
+/// verbatim writer replays these glyph by glyph, so intra-run kerning, the
+/// source's own glyph order and off-baseline glyphs (formula subscripts)
+/// reproduce exactly.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceGlyph {
+    pub text: String,
+    pub x_pt: f64,
+    /// Glyph origin y (its own baseline), in points.
+    pub y_pt: f64,
+    /// Glyph advance width, in points.
+    pub advance_pt: f64,
+}
+
+/// One inline style span of a source line, in CHARACTER indices of
+/// [`SourceLine::span_text`]: a word or phrase set in a bold/italic face
+/// inside an otherwise regular line (headings with emphasis, reference
+/// titles, defined terms).  Translated lines re-emit the span in the bold
+/// companion / synthetic oblique so the emphasis survives translation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceStyleSpan {
+    pub start: u32,
+    pub end: u32,
+    pub bold: bool,
+    pub italic: bool,
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
@@ -601,6 +711,15 @@ pub struct SourceLine {
     pub segments: Vec<SourceSeg>,
     /// The source font's resource name (page /Resources /Font key).
     pub font: String,
+    /// The runs merged into one styled string (word spaces inserted at
+    /// run gaps).  This is the translation unit when [`Self::style_spans`]
+    /// is non-empty, so span indices are exact by construction.
+    #[serde(default)]
+    pub span_text: String,
+    /// Inline bold/italic spans over [`Self::span_text`] (empty when the
+    /// line is uniformly styled — the line-level flags handle it).
+    #[serde(default)]
+    pub style_spans: Vec<SourceStyleSpan>,
     pub size_pt: f64,
     /// sRGB fill of the line's first run (style continuation).
     pub fill_rgb: [u8; 3],
@@ -672,6 +791,16 @@ fn column_of(center: crate::Coord, columns: &[(crate::Coord, crate::Coord)], wid
         }
     }
     columns.len() // full-width / unassigned
+}
+
+/// One glyph's text as a `String` (inline scalar or page text-table entry).
+fn glyph_text_string(page: &LayoutPage, index: usize) -> Option<String> {
+    let text = page.glyphs.get(index)?.text;
+    if let Some(ch) = text.as_char() {
+        return Some(ch.to_string());
+    }
+    let id = text.as_id()?;
+    page.texts.get(id as usize).map(|text| text.to_string())
 }
 
 /// Builds the v1 semantic paragraphs from one laid-out page.  Lines are
@@ -768,6 +897,22 @@ pub fn build_paragraphs_full(
                         advance: run.advance.x,
                         size: run.font_size,
                         baseline: run.origin.y,
+                        glyphs: run
+                            .glyphs()
+                            .filter_map(|index| {
+                                let glyph = page.glyphs.get(index)?;
+                                let text = glyph_text_string(page, index)?;
+                                if text.is_empty() {
+                                    return None;
+                                }
+                                Some((
+                                    text,
+                                    page.origin_base.x + glyph.origin[0],
+                                    page.origin_base.y + glyph.origin[1],
+                                    glyph.advance[0],
+                                ))
+                            })
+                            .collect(),
                     })
                     .collect(),
             });
@@ -972,8 +1117,24 @@ pub fn build_paragraphs_full(
                             size_pt: run.size as f64 / MICRO_POINTS_PER_POINT as f64,
                             baseline_pt: run.baseline as f64 / MICRO_POINTS_PER_POINT as f64,
                             font: run.font.clone(),
+                            glyphs: run
+                                .glyphs
+                                .iter()
+                                .map(|(text, x, y, advance)| SourceGlyph {
+                                    text: text.clone(),
+                                    x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
+                                    y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
+                                    advance_pt: *advance as f64
+                                        / MICRO_POINTS_PER_POINT as f64,
+                                })
+                                .collect(),
                         })
                         .collect();
+                    let styled = styled_runs(&line.runs, size_m);
+                    let (span_text, style_spans) = match styled {
+                        Some((text, spans)) => (text, spans),
+                        None => (String::new(), Vec::new()),
+                    };
                     SourceLine {
                         text: line.text.to_string(),
                         x_pt: line.bbox.left as f64 / MICRO_POINTS_PER_POINT as f64,
@@ -984,6 +1145,8 @@ pub fn build_paragraphs_full(
                         fill_rgb: line.fill_rgb,
                         runs_typography,
                         font: line.font.clone(),
+                        span_text,
+                        style_spans,
                         size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
                     }
                 })
@@ -1280,6 +1443,8 @@ pub fn apply_cell_grids(
                     fill_rgb: source_line.map(|line| line.fill_rgb).unwrap_or([0, 0, 0]),
                     runs_typography: row,
                     font: first_font,
+                    span_text: String::new(),
+                    style_spans: Vec::new(),
                     size_pt: run_size,
                 });
             }
@@ -1433,6 +1598,8 @@ pub fn apply_cell_grids(
                     fill_rgb: source_line.map(|line| line.fill_rgb).unwrap_or([0, 0, 0]),
                     runs_typography: row,
                     font: first.font.clone(),
+                    span_text: String::new(),
+                    style_spans: Vec::new(),
                     size_pt: run_size,
                 });
             }
@@ -2446,6 +2613,7 @@ mod cell_grid_tests {
             size_pt: 10.0,
             baseline_pt: 0.0,
             font: font.to_string(),
+            glyphs: Vec::new(),
         }
     }
 
@@ -2461,6 +2629,8 @@ mod cell_grid_tests {
             fill_rgb: [0, 0, 0],
             runs_typography: runs,
             font,
+            span_text: String::new(),
+            style_spans: Vec::new(),
             size_pt: 10.0,
         }
     }
@@ -2585,5 +2755,60 @@ mod cell_grid_tests {
         assert!(!paragraphs[0].cell);
         assert!(paragraphs[0].line_anchored);
         assert_eq!(source_lines[0][0].text, "left right");
+    }
+}
+
+#[cfg(test)]
+mod style_span_tests {
+    use super::*;
+
+    fn run(text: &str, x: Coord, advance: Coord, font: &str) -> FlatRun {
+        FlatRun {
+            text: text.to_string(),
+            font: font.to_string(),
+            x,
+            advance,
+            size: 10 * MICRO_POINTS_PER_POINT,
+            baseline: MICRO_POINTS_PER_POINT as Coord,
+            glyphs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_weight_runs_become_spans() {
+        let runs = vec![
+            run("regular ", 0, 40_000_000, "Helvetica"),
+            run("bold", 45_000_000, 20_000_000, "Helvetica-Bold"),
+            run(" regular", 70_000_000, 40_000_000, "Helvetica"),
+        ];
+        let (text, spans) =
+            styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("mixed styles");
+        assert_eq!(text, "regular bold regular");
+        // Gap inserts a space before the bold run; the spans cover the text.
+        assert_eq!(spans.len(), 3);
+        assert_eq!((spans[0].start, spans[0].end), (0, 8));
+        assert!(!spans[0].bold);
+        assert!(spans[1].bold && !spans[1].italic);
+        assert_eq!(&text[spans[1].start as usize..spans[1].end as usize], "bold");
+        assert_eq!(&text[spans[2].start as usize..spans[2].end as usize], " regular");
+    }
+
+    #[test]
+    fn uniform_runs_are_line_level() {
+        let runs = vec![
+            run("all ", 0, 20_000_000, "Helvetica"),
+            run("regular", 22_000_000, 30_000_000, "Helvetica"),
+        ];
+        assert!(styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).is_none());
+    }
+
+    #[test]
+    fn italic_runs_are_detected() {
+        let runs = vec![
+            run("title ", 0, 30_000_000, "Arial"),
+            run("italic", 31_000_000, 30_000_000, "Arial-ItalicMT"),
+        ];
+        let (_, spans) = styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("mixed styles");
+        assert!(spans[1].italic);
     }
 }
