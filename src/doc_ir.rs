@@ -522,10 +522,23 @@ struct FlatLine<'a> {
     fill_rgb: [u8; 3],
     /// The line carries a run gap of ≥ 2 em (a table row's cell padding).
     row_like: bool,
-    /// (text, font base name, origin.x, advance.x) of the line's
-    /// non-whitespace runs, unsorted — the raw material for cell-sized
-    /// segments and verbatim run emission.
-    runs: Vec<(String, String, crate::Coord, crate::Coord)>,
+    /// Non-whitespace runs of the line, unsorted — the raw material for
+    /// cell-sized segments and verbatim run emission.
+    runs: Vec<FlatRun>,
+}
+
+/// One run of a laid-out line, with everything verbatim emission needs to
+/// reproduce it: a formula's sub- and superscript runs carry their own
+/// font size AND baseline, and dropping either collapses the formula onto
+/// the line baseline.
+#[derive(Clone, Debug)]
+struct FlatRun {
+    text: String,
+    font: String,
+    x: crate::Coord,
+    advance: crate::Coord,
+    size: crate::Coord,
+    baseline: crate::Coord,
 }
 
 /// One cell-sized segment of a source line: the runs between "large"
@@ -554,6 +567,16 @@ pub struct SourceRun {
     /// page builder uses.
     #[serde(default)]
     pub advance_pt: f64,
+    /// The run's own font size, in points.  A formula sets its sub- and
+    /// superscripts with smaller runs; verbatim emission reproduces the
+    /// size per run.
+    #[serde(default)]
+    pub size_pt: f64,
+    /// The run's own baseline, in points (page space).  Sub- and
+    /// superscript runs sit off the line baseline; verbatim emission
+    /// places each run at its own.
+    #[serde(default)]
+    pub baseline_pt: f64,
     /// The run's font base name.
     pub font: String,
 }
@@ -738,13 +761,13 @@ pub fn build_paragraphs_full(
                 runs: runs
                     .iter()
                     .filter(|run| !run.text.trim().is_empty())
-                    .map(|run| {
-                        (
-                            run.text.clone(),
-                            run.font.to_string(),
-                            run.origin.x,
-                            run.advance.x,
-                        )
+                    .map(|run| FlatRun {
+                        text: run.text.clone(),
+                        font: run.font.to_string(),
+                        x: run.origin.x,
+                        advance: run.advance.x,
+                        size: run.font_size,
+                        baseline: run.origin.y,
                     })
                     .collect(),
             });
@@ -910,22 +933,21 @@ pub fn build_paragraphs_full(
                     // split where the inter-run gap reaches two em (cell
                     // padding), join closer runs, inserting a space for
                     // word-sized gaps so prose words stay separate.
-                    let mut sorted: Vec<&(String, String, crate::Coord, crate::Coord)> =
-                        line.runs.iter().collect();
-                    sorted.sort_by_key(|(_, _, x, _)| *x);
+                    let mut sorted: Vec<&FlatRun> = line.runs.iter().collect();
+                    sorted.sort_by_key(|run| run.x);
                     let mut merged: Vec<(String, crate::Coord, crate::Coord)> = Vec::new();
-                    for (text, _, x, advance) in sorted {
+                    for run in sorted {
                         match merged.last_mut() {
                             Some((seg_text, seg_x, seg_w))
-                                if x - (*seg_x + *seg_w) < two_em =>
+                                if run.x - (*seg_x + *seg_w) < two_em =>
                             {
-                                if x - (*seg_x + *seg_w) >= space_em {
+                                if run.x - (*seg_x + *seg_w) >= space_em {
                                     seg_text.push(' ');
                                 }
-                                seg_text.push_str(text);
-                                *seg_w = x + advance - *seg_x;
+                                seg_text.push_str(&run.text);
+                                *seg_w = run.x + run.advance - *seg_x;
                             }
-                            _ => merged.push((text.clone(), *x, *advance)),
+                            _ => merged.push((run.text.clone(), run.x, run.advance)),
                         }
                     }
                     let mut segments: Vec<SourceSeg> = merged
@@ -943,11 +965,13 @@ pub fn build_paragraphs_full(
                     let runs_typography = line
                         .runs
                         .iter()
-                        .map(|(text, font, x, advance)| SourceRun {
-                            text: text.clone(),
-                            x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
-                            advance_pt: *advance as f64 / MICRO_POINTS_PER_POINT as f64,
-                            font: font.clone(),
+                        .map(|run| SourceRun {
+                            text: run.text.clone(),
+                            x_pt: run.x as f64 / MICRO_POINTS_PER_POINT as f64,
+                            advance_pt: run.advance as f64 / MICRO_POINTS_PER_POINT as f64,
+                            size_pt: run.size as f64 / MICRO_POINTS_PER_POINT as f64,
+                            baseline_pt: run.baseline as f64 / MICRO_POINTS_PER_POINT as f64,
+                            font: run.font.clone(),
                         })
                         .collect();
                     SourceLine {
@@ -1080,12 +1104,18 @@ pub fn apply_cell_grids(
         let mut unassigned_runs: Vec<(f64, SourceRun)> = Vec::new();
         let mut total_runs = 0usize;
         for line in &lines {
-            let baseline = (line.baseline_pt * PT) as Coord;
             for run in &line.runs_typography {
                 if run.text.trim().is_empty() {
                     continue;
                 }
                 total_runs += 1;
+                // A formula's sub/superscript run sits off the line
+                // baseline; the row it belongs to is its own baseline's row.
+                let baseline = if run.baseline_pt > 0.0 {
+                    (run.baseline_pt * PT) as Coord
+                } else {
+                    (line.baseline_pt * PT) as Coord
+                };
                 let x = (run.x_pt * PT) as Coord;
                 // Nearest cell in the run's row, not strict containment:
                 // structure-model boxes approximate the ruled cells and a
@@ -1116,9 +1146,14 @@ pub fn apply_cell_grids(
                     .min_by_key(|(_, distance, _)| *distance)
                     .filter(|(_, distance, width)| *distance * 5 <= *width * 3)
                     .map(|(index, _, _)| index);
+                let run_baseline = if run.baseline_pt > 0.0 {
+                    run.baseline_pt
+                } else {
+                    line.baseline_pt
+                };
                 match target {
-                    Some(index) => cell_runs[index].push((line.baseline_pt, run.clone())),
-                    None => unassigned_runs.push((line.baseline_pt, run.clone())),
+                    Some(index) => cell_runs[index].push((run_baseline, run.clone())),
+                    None => unassigned_runs.push((run_baseline, run.clone())),
                 }
             }
         }
@@ -1230,6 +1265,12 @@ pub fn apply_cell_grids(
                 let source_line = lines
                     .iter()
                     .find(|line| (line.baseline_pt - baseline).abs() < 0.01);
+                let run_size = row
+                    .first()
+                    .map(|run| run.size_pt)
+                    .filter(|size| *size > 0.0)
+                    .or_else(|| source_line.map(|line| line.size_pt))
+                    .unwrap_or(paragraph.size_pt);
                 cell_lines.push(SourceLine {
                     text: text.clone(),
                     x_pt: first_x,
@@ -1239,7 +1280,7 @@ pub fn apply_cell_grids(
                     fill_rgb: source_line.map(|line| line.fill_rgb).unwrap_or([0, 0, 0]),
                     runs_typography: row,
                     font: first_font,
-                    size_pt: source_line.map(|line| line.size_pt).unwrap_or(paragraph.size_pt),
+                    size_pt: run_size,
                 });
             }
             if cell_lines.is_empty() {
@@ -1377,6 +1418,12 @@ pub fn apply_cell_grids(
                 let source_line = lines
                     .iter()
                     .find(|line| (line.baseline_pt - baseline).abs() < 0.01);
+                let run_size = row
+                    .first()
+                    .map(|run| run.size_pt)
+                    .filter(|size| *size > 0.0)
+                    .or_else(|| source_line.map(|line| line.size_pt))
+                    .unwrap_or(line_size);
                 residual_lines.push(SourceLine {
                     text,
                     x_pt: first.x_pt,
@@ -1386,7 +1433,7 @@ pub fn apply_cell_grids(
                     fill_rgb: source_line.map(|line| line.fill_rgb).unwrap_or([0, 0, 0]),
                     runs_typography: row,
                     font: first.font.clone(),
-                    size_pt: source_line.map(|line| line.size_pt).unwrap_or(line_size),
+                    size_pt: run_size,
                 });
             }
             if !residual_lines.is_empty() {
@@ -2396,6 +2443,8 @@ mod cell_grid_tests {
             text: text.to_string(),
             x_pt,
             advance_pt: 18.0,
+            size_pt: 10.0,
+            baseline_pt: 0.0,
             font: font.to_string(),
         }
     }
