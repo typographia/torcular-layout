@@ -1270,6 +1270,268 @@ impl CellBox {
     }
 }
 
+/// Axis-aligned rules (table borders/gridlines) on a page, in page
+/// micro-points.  Horizontal entries are `(x0, x1, y)`, vertical entries
+/// `(y0, y1, x)`; a born-digital PDF draws its table grid as vector paths,
+/// so the cell structure is recoverable WITHOUT a structure model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageRules {
+    pub horizontal: Vec<(Coord, Coord, Coord)>,
+    pub vertical: Vec<(Coord, Coord, Coord)>,
+}
+
+impl PageRules {
+    pub fn is_empty(&self) -> bool {
+        self.horizontal.is_empty() && self.vertical.is_empty()
+    }
+}
+
+/// Derives a deterministic cell grid for a region from the page's vector
+/// rules: cluster horizontal and vertical rules that cross the region into
+/// distinct lines, then cell = rectangle between consecutive lines.  Returns
+/// `None` unless the region carries at least a 2x2 grid of ≥4 cells — a
+/// single rule is decoration, not a table.
+pub fn grid_from_rules(region: Rect, rules: &PageRules) -> Option<TableGrid> {
+    const PT: Coord = MICRO_POINTS_PER_POINT;
+    let tol: Coord = PT / 2;
+    let width = region.right - region.left;
+    let height = region.top - region.bottom;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let mut xs: Vec<Coord> = Vec::new();
+    let mut ys: Vec<Coord> = Vec::new();
+    for &(x0, x1, y) in &rules.horizontal {
+        if y < region.bottom - tol || y > region.top + tol {
+            continue;
+        }
+        let overlap = x1.min(region.right) - x0.max(region.left);
+        if overlap * 5 < width * 2 {
+            continue;
+        }
+        ys.push(y);
+    }
+    for &(y0, y1, x) in &rules.vertical {
+        if x < region.left - tol || x > region.right + tol {
+            continue;
+        }
+        let overlap = y1.min(region.top) - y0.max(region.bottom);
+        if overlap * 5 < height * 2 {
+            continue;
+        }
+        xs.push(x);
+    }
+    if xs.len() < 2 || ys.len() < 2 {
+        return None;
+    }
+    // Cluster near-duplicate lines (double-drawn rules, 2-px borders).
+    let cluster = |values: &mut Vec<Coord>| -> Vec<Coord> {
+        values.sort_unstable();
+        let mut out: Vec<Coord> = Vec::new();
+        for value in values.iter().copied() {
+            match out.last_mut() {
+                Some(last) if value - *last <= PT => {
+                    *last = (*last + value) / 2;
+                }
+                _ => out.push(value),
+            }
+        }
+        out
+    };
+    let xs = cluster(&mut xs);
+    let ys = cluster(&mut ys);
+    if xs.len() < 2 || ys.len() < 2 {
+        return None;
+    }
+    let min_band: Coord = PT; // 1 pt
+    let mut cells: Vec<CellBox> = Vec::new();
+    for pair in xs.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        if right - left < min_band {
+            continue;
+        }
+        for row in ys.windows(2) {
+            let (bottom, top) = (row[0], row[1]);
+            if top - bottom < min_band {
+                continue;
+            }
+            cells.push(CellBox {
+                left,
+                bottom,
+                right,
+                top,
+            });
+        }
+    }
+    if cells.len() < 4 {
+        return None;
+    }
+    Some(TableGrid {
+        region: Rect {
+            left: xs[0],
+            bottom: ys[0],
+            right: *xs.last().expect("non-empty"),
+            top: *ys.last().expect("non-empty"),
+        },
+        cells,
+    })
+}
+
+/// Deterministic grid for a table region: vector rules first; when the
+/// table is horizontal-rule-only (booktabs), column boundaries come from
+/// the text geometry — a vertical boundary exists where a ≥3 pt gap
+/// between runs appears in most rows.  No structure model involved.
+pub fn grid_from_rules_and_text(
+    region: Rect,
+    rules: &PageRules,
+    lines: &[SourceLine],
+) -> Option<TableGrid> {
+    if let Some(grid) = grid_from_rules(region, rules) {
+        return Some(grid);
+    }
+    const PT: Coord = MICRO_POINTS_PER_POINT;
+    let tol = PT / 2;
+    let width = region.right - region.left;
+    if width <= 0 {
+        return None;
+    }
+    let mut ys: Vec<Coord> = Vec::new();
+    let mut left = Coord::MAX;
+    let mut right = Coord::MIN;
+    for &(x0, x1, y) in &rules.horizontal {
+        if y < region.bottom - tol || y > region.top + tol {
+            continue;
+        }
+        let overlap = x1.min(region.right) - x0.max(region.left);
+        if overlap * 5 < width * 2 {
+            continue;
+        }
+        ys.push(y);
+        left = left.min(x0);
+        right = right.max(x1);
+    }
+    ys.sort_unstable();
+    let mut merged: Vec<Coord> = Vec::new();
+    for value in ys {
+        match merged.last_mut() {
+            Some(last) if value - *last <= PT => *last = (*last + value) / 2,
+            _ => merged.push(value),
+        }
+    }
+    if merged.len() < 2 || right - left < 2 * PT {
+        return None;
+    }
+    let ys = merged;
+    let top = *ys.last().expect("non-empty");
+    let bottom = ys[0];
+    // Text rows inside the ruled band, as run intervals.
+    let rows: Vec<Vec<(Coord, Coord)>> = lines
+        .iter()
+        .filter_map(|line| {
+            let baseline = (line.baseline_pt * PT as f64) as Coord;
+            if baseline < bottom - PT || baseline > top + PT {
+                return None;
+            }
+            let mut intervals: Vec<(Coord, Coord)> = line
+                .runs_typography
+                .iter()
+                .filter(|run| !run.text.trim().is_empty())
+                .map(|run| {
+                    let x0 = (run.x_pt * PT as f64) as Coord;
+                    (x0, x0 + (run.advance_pt * PT as f64) as Coord)
+                })
+                .collect();
+            intervals.sort_unstable();
+            (!intervals.is_empty()).then_some(intervals)
+        })
+        .collect();
+    if rows.len() < 2 {
+        return None;
+    }
+    let row_gaps = |intervals: &[(Coord, Coord)]| -> Vec<(Coord, Coord)> {
+        intervals
+            .windows(2)
+            .filter_map(|pair| {
+                let gap = pair[1].0 - pair[0].1;
+                (gap >= 3 * PT).then_some((pair[0].1, pair[1].0))
+            })
+            .collect()
+    };
+    let mut midpoints: Vec<Coord> = rows
+        .iter()
+        .flat_map(|row| row_gaps(row))
+        .map(|(x0, x1)| (x0 + x1) / 2)
+        .collect();
+    if midpoints.is_empty() {
+        return None;
+    }
+    midpoints.sort_unstable();
+    let mut centers: Vec<Coord> = Vec::new();
+    for value in midpoints {
+        match centers.last_mut() {
+            Some(last) if value - *last <= 3 * PT => *last = (*last + value) / 2,
+            _ => centers.push(value),
+        }
+    }
+    // Keep only boundaries most rows agree on (cell padding exists in every
+    // row; a one-off wide word gap does not).
+    let support_floor = (rows.len() * 6 + 9) / 10; // ceil(0.6 * rows)
+    let mut separators: Vec<Coord> = Vec::new();
+    for center in centers {
+        let support = rows
+            .iter()
+            .filter(|row| {
+                row_gaps(row)
+                    .iter()
+                    .any(|(x0, x1)| center - tol >= *x0 && center + tol <= *x1)
+            })
+            .count();
+        if support >= support_floor.max(2)
+            && center > left + 3 * PT
+            && center < right - 3 * PT
+            && separators.last().is_none_or(|last| center - *last >= 3 * PT)
+        {
+            separators.push(center);
+        }
+    }
+    if separators.is_empty() || ys.len() < 2 {
+        return None;
+    }
+    let mut xs: Vec<Coord> = Vec::with_capacity(separators.len() + 2);
+    xs.push(left);
+    xs.extend(separators);
+    xs.push(right);
+    let mut cells: Vec<CellBox> = Vec::new();
+    for pair in xs.windows(2) {
+        if pair[1] - pair[0] < PT {
+            continue;
+        }
+        for row in ys.windows(2) {
+            if row[1] - row[0] < PT {
+                continue;
+            }
+            cells.push(CellBox {
+                left: pair[0],
+                bottom: row[0],
+                right: pair[1],
+                top: row[1],
+            });
+        }
+    }
+    if cells.len() < 4 {
+        return None;
+    }
+    Some(TableGrid {
+        region: Rect {
+            left,
+            bottom,
+            right,
+            top,
+        },
+        cells,
+    })
+}
+
 /// One detected table: the region the structure model saw plus its cells,
 /// in page micro-points.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
