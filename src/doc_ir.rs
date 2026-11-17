@@ -511,6 +511,8 @@ struct FlatLine<'a> {
     size: crate::Coord,
     font: String,
     vertical: bool,
+    /// sRGB fill of the line's first run (style continuation).
+    fill_rgb: [u8; 3],
     /// The line carries a run gap of ≥ 2 em (a table row's cell padding).
     row_like: bool,
     /// (text, font base name, origin.x, advance.x) of the line's
@@ -565,6 +567,8 @@ pub struct SourceLine {
     /// The source font's resource name (page /Resources /Font key).
     pub font: String,
     pub size_pt: f64,
+    /// sRGB fill of the line's first run (style continuation).
+    pub fill_rgb: [u8; 3],
     /// Run-shaped pieces (per-font text + anchor) for verbatim
     /// re-emission; empty when the runs were not captured.
     pub runs_typography: Vec<SourceRun>,
@@ -685,11 +689,16 @@ pub fn build_paragraphs_full(
             let runs = page.line_runs(line);
             let size = runs.first().map(|run| run.font_size).unwrap_or(0);
             let vertical = runs.first().is_some_and(|run| run.vertical);
+            let line_fill = runs
+                .first()
+                .map(|run| run.fill_rgb)
+                .unwrap_or([0, 0, 0]);
             lines.push(FlatLine {
                 bbox: line.bbox,
                 baseline: line.baseline,
                 text: line.text.as_str(),
                 size,
+                fill_rgb: line_fill,
                 font: runs
                     .first()
                     .map(|run| run.font.to_string())
@@ -935,6 +944,7 @@ pub fn build_paragraphs_full(
                         width_pt: (line.bbox.right - line.bbox.left) as f64
                             / MICRO_POINTS_PER_POINT as f64,
                         segments,
+                        fill_rgb: line.fill_rgb,
                         runs_typography,
                         font: line.font.clone(),
                         size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
@@ -1429,6 +1439,7 @@ mod tests {
 
     fn glyph(text: &str, font_size: Coord) -> Glyph {
         Glyph {
+            fill_rgb: [0, 0, 0],
             text: GlyphText::id(crate::test_intern_text(text)),
             text_object: 0,
             mcid: NO_MCID,
@@ -1459,6 +1470,7 @@ mod tests {
     ) -> Line {
         let run_start = page.runs.len() as u32;
         page.runs.push(TextRun {
+            fill_rgb: [0, 0, 0],
             text: text.to_string(),
             font_id: crate::test_intern_font("F1"),
             font: "F1".into(),
@@ -1550,6 +1562,7 @@ mod tests {
             size: 10 * m,
             font: "F1".to_string(),
             vertical: false,
+            fill_rgb: [0, 0, 0],
             row_like: false,
             runs: Vec::new(),
         };

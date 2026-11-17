@@ -328,6 +328,7 @@ mod tests {
         let m = MICRO_POINTS_PER_POINT;
         let advance = 5 * m;
         Glyph {
+            fill_rgb: [0, 0, 0],
             text: GlyphText::char(text),
             text_object: 1,
             mcid: crate::NO_MCID,

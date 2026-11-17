@@ -281,6 +281,9 @@ pub struct GlyphStyle {
     pub tfs: i32,
     pub rise: i32,
     pub vertical: bool,
+    /// The fill colour at the show operation as sRGB bytes — captured for
+    /// the translation write path (style continuation).
+    pub fill_rgb: [u8; 3],
     /// `[size_h, size_v, axis_x, axis_y]` as f64 bit patterns.  Computed once
     /// per style so grouping does not repeat hypot/normalization per glyph.
     pub metric_bits: [u64; 4],
@@ -471,6 +474,9 @@ pub struct Glyph {
     pub mcid: u32,
     pub font: FontId,
     pub font_size: Coord,
+    /// The fill colour at the show operation as sRGB bytes (style
+    /// continuation for the translation write path).
+    pub fill_rgb: [u8; 3],
     pub origin: Point,
     pub advance: Point,
     pub tfs: Coord,
@@ -505,6 +511,8 @@ pub struct TextRun {
     pub font_id: FontId,
     pub font: std::sync::Arc<str>,
     pub font_size: Coord,
+    /// sRGB fill at the show operation (style continuation).
+    pub fill_rgb: [u8; 3],
     /// The raw text-space font size the run was set with (pdf.js
     /// textState.fontSize); a change splits the run.  Layout-only.
     pub tfs: Coord,
@@ -689,6 +697,9 @@ struct GlyphSer<'a> {
     mcid: Option<u32>,
     font: &'a str,
     font_size: Coord,
+    /// sRGB fill at the show op (style continuation for translation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fill_rgb: Option<[u8; 3]>,
     origin: Point,
     advance: Point,
     trm: [Coord; 6],
@@ -756,6 +767,7 @@ impl Serialize for LayoutPage {
                     mcid: style.mcid(),
                     font: self.font(style),
                     font_size: style.font_size,
+                    fill_rgb: Some(style.fill_rgb),
                     origin,
                     advance,
                     trm: [
@@ -1057,6 +1069,7 @@ impl LayoutPage {
                 trm: glyph.trm,
                 font_size: glyph.font_size,
                 font: glyph.font,
+                fill_rgb: glyph.fill_rgb,
                 text_object: glyph.text_object,
                 show_object: glyph.text_object,
                 mcid: glyph.mcid,
@@ -1415,6 +1428,7 @@ fn build_runs(
                 text_object: style.text_object,
                 show_object: style.show_object,
                 mcid: style.mcid(),
+                fill_rgb: style.fill_rgb,
                 origin,
                 advance,
                 dir: glyph.dir,
@@ -2022,6 +2036,7 @@ mod tests {
     fn glyph(text: &str, x: i64, y: i64) -> Glyph {
         let advance = 7 * MICRO_POINTS_PER_POINT;
         Glyph {
+            fill_rgb: [0, 0, 0],
             text: GlyphText::id(test_intern_text(text)),
             text_object: 1,
             mcid: NO_MCID,
@@ -2241,6 +2256,7 @@ mod tests {
         page.set_glyphs(glyphs);
         let table = page.table();
         let run = TextRun {
+            fill_rgb: [0, 0, 0],
             text: " A".to_string(),
             font_id: 0,
             font: "F1".into(),
@@ -2445,6 +2461,7 @@ mod gutter_split_tests {
         let m = MICRO_POINTS_PER_POINT;
         let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
             Glyph {
+            fill_rgb: [0, 0, 0],
                 text: GlyphText::id(test_intern_text(text)),
                 text_object: 1,
                 mcid: NO_MCID,
