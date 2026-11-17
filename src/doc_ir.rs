@@ -367,12 +367,19 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
         let bold = font_name_is_bold(&run.font);
         let italic = font_name_is_italic(&run.font);
         match spans.last_mut() {
-            Some(span) if span.bold == bold && span.italic == italic => span.end = end,
+            Some(span)
+                if span.bold == bold
+                    && span.italic == italic
+                    && span.fill_rgb == run.fill_rgb =>
+            {
+                span.end = end;
+            }
             _ => spans.push(SourceStyleSpan {
                 start,
                 end,
                 bold,
                 italic,
+                fill_rgb: run.fill_rgb,
             }),
         }
     }
@@ -380,7 +387,11 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
         return None;
     }
     // Uniform style: the line-level flags cover it.
-    if spans.iter().all(|span| span.bold == spans[0].bold && span.italic == spans[0].italic) {
+    if spans.iter().all(|span| {
+        span.bold == spans[0].bold
+            && span.italic == spans[0].italic
+            && span.fill_rgb == spans[0].fill_rgb
+    }) {
         return None;
     }
     Some((text, spans))
@@ -606,6 +617,8 @@ struct FlatRun {
     /// replays these exactly, so intra-run kerning and glyph baselines are
     /// reproduced instead of approximated by the font's advances.
     glyphs: Vec<(String, crate::Coord, crate::Coord, crate::Coord)>,
+    /// sRGB fill at the show operation (inline colour, e.g. link text).
+    fill_rgb: [u8; 3],
 }
 
 impl SourceLine {
@@ -662,6 +675,9 @@ pub struct SourceRun {
     /// Per-glyph positions for exact verbatim replay.
     #[serde(default)]
     pub glyphs: Vec<SourceGlyph>,
+    /// sRGB fill at the show operation (inline colour).
+    #[serde(default)]
+    pub fill_rgb: [u8; 3],
 }
 
 /// One glyph of a source run: its text and its exact page position.  The
@@ -689,6 +705,9 @@ pub struct SourceStyleSpan {
     pub end: u32,
     pub bold: bool,
     pub italic: bool,
+    /// sRGB fill of the span (inline colour, e.g. link text).
+    #[serde(default)]
+    pub fill_rgb: [u8; 3],
 }
 
 /// One source line of a paragraph, kept for re-emission in the original
@@ -913,6 +932,7 @@ pub fn build_paragraphs_full(
                                 ))
                             })
                             .collect(),
+                        fill_rgb: run.fill_rgb,
                     })
                     .collect(),
             });
@@ -1128,6 +1148,7 @@ pub fn build_paragraphs_full(
                                         / MICRO_POINTS_PER_POINT as f64,
                                 })
                                 .collect(),
+                            fill_rgb: run.fill_rgb,
                         })
                         .collect();
                     let styled = styled_runs(&line.runs, size_m);
@@ -2614,6 +2635,7 @@ mod cell_grid_tests {
             baseline_pt: 0.0,
             font: font.to_string(),
             glyphs: Vec::new(),
+            fill_rgb: [0, 0, 0],
         }
     }
 
@@ -2771,6 +2793,7 @@ mod style_span_tests {
             size: 10 * MICRO_POINTS_PER_POINT,
             baseline: MICRO_POINTS_PER_POINT as Coord,
             glyphs: Vec::new(),
+            fill_rgb: [0, 0, 0],
         }
     }
 
@@ -2800,6 +2823,22 @@ mod style_span_tests {
             run("regular", 22_000_000, 30_000_000, "Helvetica"),
         ];
         assert!(styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).is_none());
+    }
+
+    #[test]
+    fn colour_only_changes_make_spans() {
+        let mut blue = run("link", 31_000_000, 30_000_000, "Arial");
+        blue.fill_rgb = [0, 0, 255];
+        let runs = vec![
+            run("see ", 0, 20_000_000, "Arial"),
+            blue,
+            run(" end", 61_000_000, 20_000_000, "Arial"),
+        ];
+        let (text, spans) = styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("colour spans");
+        assert_eq!(text, "see link end");
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[1].fill_rgb, [0, 0, 255]);
+        assert!(!spans[1].bold && !spans[1].italic);
     }
 
     #[test]
