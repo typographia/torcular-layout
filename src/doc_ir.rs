@@ -326,7 +326,14 @@ pub struct SourceLineSeed<'a> {
 /// Whether a font base name marks a bold face (style spans).
 fn font_name_is_bold(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("bold") || name.contains("black") || name.contains("heavy")
+    // "medi" covers the LaTeX Nimbus Roman convention (NimbusRomNo9L-Medi
+    // is the bold/semibold variant of the Computer Modern family).
+    name.contains("bold")
+        || name.contains("black")
+        || name.contains("heavy")
+        || name.contains("medi")
+        || name.contains("semibold")
+        || name.contains("demibold")
 }
 
 /// Whether a font base name marks an italic/oblique face (style spans).
