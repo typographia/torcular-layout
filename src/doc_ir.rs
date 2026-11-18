@@ -1532,20 +1532,22 @@ pub fn protected_spans(text: &str) -> Vec<(u32, u32)> {
         }
         let start_u32 = start as u32;
         let end_u32 = index as u32;
-        // Skip when the range is already covered by a protected token.
-        if spans
-            .iter()
-            .any(|&(span_start, span_end)| span_start <= start_u32 && end_u32 <= span_end)
-        {
-            continue;
-        }
-        match spans.last_mut() {
-            Some(last) if last.1 >= start_u32 => last.1 = end_u32,
-            _ => spans.push((start_u32, end_u32)),
-        }
+        // Collect the symbol run; the union pass below merges it with any
+        // protected token it touches.  (The old `last_mut` merge assumed
+        // the symbol came AFTER every token span: a leading bullet and a
+        // URL later in the line produced an inverted range (15,1), which
+        // then panicked the translation splice.)
+        spans.push((start_u32, end_u32));
     }
     spans.sort_unstable();
-    spans
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.0 <= last.1 => last.1 = last.1.max(span.1),
+            _ => merged.push(span),
+        }
+    }
+    merged
 }
 
 /// Characters that are notation rather than language: bullets, arrows,
