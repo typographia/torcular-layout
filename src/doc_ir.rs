@@ -2762,10 +2762,58 @@ impl ShiftMockProvider {
     }
 }
 
+/// Splits text into structured-markup tokens (`<style>`, `</code>`, …)
+/// and prose runs: the provider-facing structured input carries tags that
+/// must reach the engine verbatim, so the mocks shift only the prose.
+fn split_markup_runs(text: &str) -> Vec<(bool /*is_tag*/, &str)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end) = text[i..].find('>').map(|offset| i + offset) {
+                let inner = &text[i + 1..end];
+                let name: String = inner
+                    .chars()
+                    .skip_while(|ch| *ch == '/')
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .collect();
+                let is_tag = !name.is_empty()
+                    && inner.chars().all(|ch| {
+                        ch == '/' || ch.is_ascii_alphanumeric() || ch == '_'
+                    });
+                if is_tag {
+                    if start < i {
+                        out.push((false, &text[start..i]));
+                    }
+                    out.push((true, &text[i..=end]));
+                    i = end + 1;
+                    start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if start < text.len() {
+        out.push((false, &text[start..]));
+    }
+    out
+}
+
 impl TranslationProvider for ShiftMockProvider {
     fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
         self.translations += 1;
-        text.chars().map(Self::shift_char).collect()
+        let mut out = String::with_capacity(text.len());
+        for (is_tag, run) in split_markup_runs(text) {
+            if is_tag {
+                out.push_str(run);
+            } else {
+                out.extend(run.chars().map(Self::shift_char));
+            }
+        }
+        out
     }
 }
 
