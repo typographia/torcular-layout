@@ -280,6 +280,10 @@ pub struct GlyphStyle {
     pub mcid: u32,
     pub tfs: i32,
     pub rise: i32,
+    /// The face's /FontDescriptor /ItalicAngle in millidegrees (0 =
+    /// upright or unknown).  The writer's synthetic italic shear is
+    /// tan(angle) with a 12° typographic fallback.
+    pub italic_angle_mdeg: i32,
     pub vertical: bool,
     /// The fill colour at the show operation as sRGB bytes — captured for
     /// the translation write path (style continuation).
@@ -516,6 +520,8 @@ pub struct TextRun {
     /// The raw text-space font size the run was set with (pdf.js
     /// textState.fontSize); a change splits the run.  Layout-only.
     pub tfs: Coord,
+    /// The face's /ItalicAngle in millidegrees (0 = upright/unknown).
+    pub italic_angle_mdeg: i32,
     pub text_object: u32,
     /// Show operator identity (`Tj`/`TJ`/`'`/`"`) shared by the run.
     pub show_object: u32,
@@ -553,6 +559,7 @@ struct TextRunSer<'a> {
     text: &'a str,
     font: &'a str,
     font_size: Coord,
+    italic_angle_mdeg: i32,
     text_object: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcid: Option<u32>,
@@ -582,6 +589,7 @@ impl Serialize for TextRun {
             text: &self.text,
             font: &self.font,
             font_size: self.font_size,
+            italic_angle_mdeg: self.italic_angle_mdeg,
             text_object: self.text_object,
             mcid: self.mcid,
             origin: self.origin,
@@ -1075,6 +1083,7 @@ impl LayoutPage {
                 mcid: glyph.mcid,
                 tfs: clamp_i32(glyph.tfs),
                 rise: clamp_i32(glyph.rise),
+                italic_angle_mdeg: 0,
                 vertical: glyph.vertical,
                 metric_bits: GlyphStyle::compute_metrics(glyph.trm, glyph.vertical),
             };
@@ -1425,6 +1434,7 @@ fn build_runs(
                 }),
                 font_size: style.font_size,
                 tfs: i64::from(style.tfs),
+                italic_angle_mdeg: style.italic_angle_mdeg,
                 text_object: style.text_object,
                 show_object: style.show_object,
                 mcid: style.mcid(),
@@ -2262,6 +2272,7 @@ mod tests {
             font: "F1".into(),
             font_size: 12 * m,
             tfs: 12 * m,
+            italic_angle_mdeg: 0,
             text_object: 1,
             show_object: 1,
             mcid: None,

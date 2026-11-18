@@ -338,6 +338,28 @@ fn font_name_is_italic(name: &str) -> bool {
 /// Builds the styled text and inline style spans of one line from its runs.
 /// Returns `(text, spans)` when the line mixes bold/italic faces, `None`
 /// when it is uniformly styled (or has no runs).
+/// Word-space gap threshold.  Rule: a run gap is a SPACE when it reaches
+/// the font's space-glyph advance.  The advance is measured from the
+/// line's own painted whitespace glyphs when it has any (PDF-native);
+/// otherwise the fallback is 0.2 em = 0.8 × the 0.25 em Latin standard
+/// space width.  (docs/notes/translate-numeric-coupling-audit.md §5.3.)
+fn space_gap_threshold(runs: &[FlatRun], size_m: Coord) -> Coord {
+    let mut widths: Vec<Coord> = runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .filter(|(text, ..)| !text.is_empty() && text.chars().all(char::is_whitespace))
+        .map(|(_, .., advance)| *advance)
+        .filter(|advance| *advance > 0)
+        .collect();
+    if widths.is_empty() {
+        return size_m / 5;
+    }
+    widths.sort_unstable();
+    let median = widths[widths.len() / 2];
+    // 0.8 × the measured space advance, at least 1 µpt.
+    ((median * 4) / 5).max(1)
+}
+
 fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceStyleSpan>)> {
     if runs.is_empty() {
         return None;
@@ -347,7 +369,7 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
         .filter(|run| !run.text.trim().is_empty())
         .collect();
     sorted.sort_by_key(|run| run.x);
-    let space_em = size_m / 5;
+    let space_em = space_gap_threshold(runs, size_m);
     let mut text = String::new();
     let mut spans: Vec<SourceStyleSpan> = Vec::new();
     let mut previous_end_x: Option<Coord> = None;
@@ -656,6 +678,8 @@ struct FlatRun {
     glyphs: Vec<(String, crate::Coord, crate::Coord, crate::Coord)>,
     /// sRGB fill at the show operation (inline colour, e.g. link text).
     fill_rgb: [u8; 3],
+    /// The face's /ItalicAngle in degrees (0 = upright/unknown).
+    italic_angle_deg: f32,
 }
 
 impl SourceLine {
@@ -715,6 +739,10 @@ pub struct SourceRun {
     /// sRGB fill at the show operation (inline colour).
     #[serde(default)]
     pub fill_rgb: [u8; 3],
+    /// The face's /ItalicAngle in degrees (0 = upright/unknown); the
+    /// writer's synthetic oblique uses tan(this) with a 12° fallback.
+    #[serde(default)]
+    pub italic_angle_deg: f32,
 }
 
 /// One word slot of a source line: the word's left x and ink width.  A
@@ -831,6 +859,10 @@ pub struct SourceLine {
     /// emitted with a rotated text matrix at their source origin.
     #[serde(default)]
     pub orientation_deg: i32,
+    /// Italic angle of the line's first slanted face in degrees (0 =
+    /// upright); drives the synthetic-oblique shear of translated text.
+    #[serde(default)]
+    pub italic_angle_deg: f32,
     pub size_pt: f64,
     /// sRGB fill of the line's first run (style continuation).
     pub fill_rgb: [u8; 3],
@@ -1009,6 +1041,7 @@ pub fn build_paragraphs_full(
                         advance: run.advance.x,
                         size: run.font_size,
                         baseline: run.origin.y,
+                        italic_angle_deg: run.italic_angle_mdeg as f32 / 1000.0,
                         glyphs: run
                             .glyphs()
                             .filter_map(|index| {
@@ -1186,7 +1219,7 @@ pub fn build_paragraphs_full(
                         10 * MICRO_POINTS_PER_POINT as i64
                     };
                     let two_em = size_m * 2;
-                    let space_em = size_m / 5;
+                    let space_em = space_gap_threshold(&line.runs, size_m);
                     // Merge runs into cell-sized segments (µpt space):
                     // split where the inter-run gap reaches two em (cell
                     // padding), join closer runs, inserting a space for
@@ -1242,6 +1275,7 @@ pub fn build_paragraphs_full(
                                 })
                                 .collect(),
                             fill_rgb: run.fill_rgb,
+                            italic_angle_deg: run.italic_angle_deg,
                         })
                         .collect();
                     let styled = styled_runs(&line.runs, size_m);
@@ -1421,6 +1455,12 @@ pub fn build_paragraphs_full(
                         style_spans,
                         words,
                         orientation_deg: line.orientation,
+                        italic_angle_deg: line
+                            .runs
+                            .iter()
+                            .map(|run| run.italic_angle_deg)
+                            .find(|angle| angle.abs() >= 1.0)
+                            .unwrap_or(0.0),
                         size_pt: line.size as f64 / MICRO_POINTS_PER_POINT as f64,
                     }
                 })
@@ -2098,6 +2138,9 @@ pub fn apply_cell_grids(
                     orientation_deg: source_line
                         .map(|line| line.orientation_deg)
                         .unwrap_or(0),
+                    italic_angle_deg: source_line
+                        .map(|line| line.italic_angle_deg)
+                        .unwrap_or(0.0),
                     size_pt: run_size,
                 });
             }
@@ -2257,6 +2300,9 @@ pub fn apply_cell_grids(
                     orientation_deg: source_line
                         .map(|line| line.orientation_deg)
                         .unwrap_or(0),
+                    italic_angle_deg: source_line
+                        .map(|line| line.italic_angle_deg)
+                        .unwrap_or(0.0),
                     size_pt: run_size,
                 });
             }
@@ -2826,6 +2872,7 @@ mod tests {
             font: "F1".into(),
             font_size,
             tfs: font_size,
+            italic_angle_mdeg: 0,
             text_object: 0,
             show_object: 0,
             mcid: None,
@@ -3271,6 +3318,7 @@ mod cell_grid_tests {
             size_pt: 10.0,
             baseline_pt: 0.0,
             font: font.to_string(),
+            italic_angle_deg: 0.0,
             glyphs: Vec::new(),
             fill_rgb: [0, 0, 0],
         }
@@ -3292,6 +3340,7 @@ mod cell_grid_tests {
             style_spans: Vec::new(),
             words: Vec::new(),
             orientation_deg: 0,
+            italic_angle_deg: 0.0,
             size_pt: 10.0,
         }
     }
@@ -3433,6 +3482,7 @@ mod style_span_tests {
             baseline: MICRO_POINTS_PER_POINT as Coord,
             glyphs: Vec::new(),
             fill_rgb: [0, 0, 0],
+            italic_angle_deg: 0.0,
         }
     }
 
