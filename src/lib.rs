@@ -168,6 +168,10 @@ impl Default for PageBox {
     }
 }
 
+pub mod doc_ir;
+
+pub use doc_ir::{apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, Association, CellBox, DocIr, FitResult, MockZhProvider, Paragraph, ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceRun, SourceStyleSpan, PageRules, grid_from_rules, grid_from_rules_and_text, protected_spans, TableGrid, TranslationProvider, SourceLine};
+
 pub mod pdfjs_bidi;
 mod pdfjs_bidi_tables;
 
@@ -281,7 +285,14 @@ pub struct GlyphStyle {
     pub mcid: u32,
     pub tfs: i32,
     pub rise: i32,
+    /// The face's /FontDescriptor /ItalicAngle in millidegrees (0 =
+    /// upright or unknown).  The writer's synthetic italic shear is
+    /// tan(angle) with a 12° typographic fallback.
+    pub italic_angle_mdeg: i32,
     pub vertical: bool,
+    /// The fill colour at the show operation as sRGB bytes — captured for
+    /// the translation write path (style continuation).
+    pub fill_rgb: [u8; 3],
     /// Font-metric band around the baseline, in user-space micro-points.
     pub band_top: Coord,
     pub band_bottom: Coord,
@@ -519,6 +530,9 @@ pub struct Glyph {
     pub mcid: u32,
     pub font: FontId,
     pub font_size: Coord,
+    /// The fill colour at the show operation as sRGB bytes (style
+    /// continuation for the translation write path).
+    pub fill_rgb: [u8; 3],
     pub origin: Point,
     pub advance: Point,
     pub tfs: Coord,
@@ -556,9 +570,13 @@ pub struct TextRun {
     pub font_id: FontId,
     pub font: std::sync::Arc<str>,
     pub font_size: Coord,
+    /// sRGB fill at the show operation (style continuation).
+    pub fill_rgb: [u8; 3],
     /// The raw text-space font size the run was set with (pdf.js
     /// textState.fontSize); a change splits the run.  Layout-only.
     pub tfs: Coord,
+    /// The face's /ItalicAngle in millidegrees (0 = upright/unknown).
+    pub italic_angle_mdeg: i32,
     pub text_object: u32,
     /// Show operator identity (`Tj`/`TJ`/`'`/`"`) shared by the run.
     pub show_object: u32,
@@ -599,6 +617,7 @@ struct TextRunSer<'a> {
     text: &'a str,
     font: &'a str,
     font_size: Coord,
+    italic_angle_mdeg: i32,
     text_object: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcid: Option<u32>,
@@ -628,6 +647,7 @@ impl Serialize for TextRun {
             text: &self.text,
             font: &self.font,
             font_size: self.font_size,
+            italic_angle_mdeg: self.italic_angle_mdeg,
             text_object: self.text_object,
             mcid: self.mcid,
             origin: self.origin,
@@ -743,6 +763,9 @@ struct GlyphSer<'a> {
     mcid: Option<u32>,
     font: &'a str,
     font_size: Coord,
+    /// sRGB fill at the show op (style continuation for translation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fill_rgb: Option<[u8; 3]>,
     origin: Point,
     advance: Point,
     trm: [Coord; 6],
@@ -810,6 +833,7 @@ impl Serialize for LayoutPage {
                     mcid: style.mcid(),
                     font: self.font(style),
                     font_size: style.font_size,
+                    fill_rgb: Some(style.fill_rgb),
                     origin,
                     advance,
                     trm: [
@@ -1111,11 +1135,13 @@ impl LayoutPage {
                 trm: glyph.trm,
                 font_size: glyph.font_size,
                 font: glyph.font,
+                fill_rgb: glyph.fill_rgb,
                 text_object: glyph.text_object,
                 show_object: glyph.text_object,
                 mcid: glyph.mcid,
                 tfs: clamp_i32(glyph.tfs),
                 rise: clamp_i32(glyph.rise),
+                italic_angle_mdeg: 0,
                 vertical: glyph.vertical,
                 band_top: glyph.bbox_tight.top - glyph.origin.y,
                 band_bottom: glyph.bbox_tight.bottom - glyph.origin.y,
@@ -1491,9 +1517,11 @@ fn build_runs(
                 }),
                 font_size: style.font_size,
                 tfs: i64::from(style.tfs),
+                italic_angle_mdeg: style.italic_angle_mdeg,
                 text_object: style.text_object,
                 show_object: style.show_object,
                 mcid: style.mcid(),
+                fill_rgb: style.fill_rgb,
                 origin,
                 advance,
                 dir: glyph.dir,
@@ -2103,6 +2131,7 @@ mod tests {
     fn glyph(text: &str, x: i64, y: i64) -> Glyph {
         let advance = 7 * MICRO_POINTS_PER_POINT;
         Glyph {
+            fill_rgb: [0, 0, 0],
             text: GlyphText::id(test_intern_text(text)),
             text_object: 1,
             mcid: NO_MCID,
@@ -2324,11 +2353,13 @@ mod tests {
         page.set_glyphs(glyphs);
         let table = page.table();
         let run = TextRun {
+            fill_rgb: [0, 0, 0],
             text: " A".to_string(),
             font_id: 0,
             font: "F1".into(),
             font_size: 12 * m,
             tfs: 12 * m,
+            italic_angle_mdeg: 0,
             text_object: 1,
             show_object: 1,
             band_top: 8 * m,
@@ -2530,6 +2561,7 @@ mod gutter_split_tests {
         let m = MICRO_POINTS_PER_POINT;
         let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
             Glyph {
+            fill_rgb: [0, 0, 0],
                 text: GlyphText::id(test_intern_text(text)),
                 text_object: 1,
                 mcid: NO_MCID,

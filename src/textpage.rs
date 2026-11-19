@@ -1099,6 +1099,7 @@ mod tests {
         let m = MICRO_POINTS_PER_POINT;
         let advance = 5 * m;
         Glyph {
+            fill_rgb: [0, 0, 0],
             text: GlyphText::char(text),
             text_object: 1,
             mcid: crate::NO_MCID,
@@ -1358,6 +1359,7 @@ mod tests {
             bbox_tight: Rect::new(left * m, (y - size) * m, right * m, y * m),
             dir: TextDirection::Ltr,
             vertical: true,
+            fill_rgb: [0, 0, 0],
             rise: 0,
             flags: GlyphFlags::default(),
         }
@@ -1392,6 +1394,7 @@ mod tests {
             mcid: crate::NO_MCID,
             font: 0,
             font_size: size * m,
+            fill_rgb: [0, 0, 0],
             tfs: size * m,
             origin: Point::new(x * m, y * m),
             advance: Point::new(0, -size * m),
