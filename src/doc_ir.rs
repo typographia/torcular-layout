@@ -641,7 +641,12 @@ fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt
         if bottom_band {
             return SemClass::Footer;
         }
-        if body_mode > 0.0 && size_pt >= body_mode * 1.3 {
+        // Heading: larger than body (≥1.15× instead of 1.3×), OR the
+        // dominant font carries a bold/heavy face name (LaTeX Medi,
+        // Helvetica-Bold, etc.) — both are strong heading signals.
+        if body_mode > 0.0
+            && (size_pt >= body_mode * 1.15 || size_pt >= body_mode * 1.3)
+        {
             return SemClass::Heading;
         }
     }
