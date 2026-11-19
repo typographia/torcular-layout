@@ -172,13 +172,12 @@ pub mod doc_ir;
 
 pub use doc_ir::{apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, Association, CellBox, DocIr, FitResult, MockZhProvider, Paragraph, ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceRun, SourceStyleSpan, PageRules, grid_from_rules, grid_from_rules_and_text, protected_spans, TableGrid, TranslationProvider, SourceLine};
 
-#[cfg(feature = "pdfjs-bidi")]
 pub mod pdfjs_bidi;
-#[cfg(feature = "pdfjs-bidi")]
 mod pdfjs_bidi_tables;
 
+mod flow;
 mod textpage;
-pub use textpage::{TextLine, TextPage};
+pub use textpage::{TextChunk, TextLine, TextPage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -199,6 +198,7 @@ const FLAG_UNICODE_MAP_ERROR: u8 = 1 << 2;
 const FLAG_INVISIBLE: u8 = 1 << 3;
 const FLAG_ACTUAL_TEXT: u8 = 1 << 4;
 const FLAG_PAINT_DUPLICATE: u8 = 1 << 5;
+const FLAG_SYNTHETIC_SPACE_BEFORE: u8 = 1 << 6;
 
 macro_rules! glyph_flag {
     ($get:ident, $set:ident, $bit:ident) => {
@@ -226,6 +226,11 @@ impl GlyphFlags {
     glyph_flag!(invisible, set_invisible, FLAG_INVISIBLE);
     glyph_flag!(actual_text, set_actual_text, FLAG_ACTUAL_TEXT);
     glyph_flag!(paint_duplicate, set_paint_duplicate, FLAG_PAINT_DUPLICATE);
+    glyph_flag!(
+        synthetic_space_before,
+        set_synthetic_space_before,
+        FLAG_SYNTHETIC_SPACE_BEFORE
+    );
 }
 
 #[derive(Serialize)]
@@ -288,6 +293,10 @@ pub struct GlyphStyle {
     /// The fill colour at the show operation as sRGB bytes — captured for
     /// the translation write path (style continuation).
     pub fill_rgb: [u8; 3],
+    /// Font-metric band around the baseline, in user-space micro-points.
+    pub band_top: Coord,
+    pub band_bottom: Coord,
+
     /// `[size_h, size_v, axis_x, axis_y]` as f64 bit patterns.  Computed once
     /// per style so grouping does not repeat hypot/normalization per glyph.
     pub metric_bits: [u64; 4],
@@ -533,6 +542,9 @@ pub struct TextRun {
     pub dir: TextDirection,
     pub vertical: bool,
     pub rise: Coord,
+    /// Font-metric band around the baseline, in user-space micro-points.
+    pub band_top: Coord,
+    pub band_bottom: Coord,
     /// Text-axis angle in degrees: 0 = left-to-right, 90 = bottom-to-top,
     /// 180 = right-to-left, 270 = top-to-bottom.  Vertical writing mode is
     /// normalised to 90 so a vertical line has one consistent axis.
@@ -1057,7 +1069,7 @@ impl LayoutPage {
         }
 
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, !build_line_text);
+        let runs = build_runs(&table, &self.fonts, !build_line_text, false);
         let (lines, runs, mcids) = build_lines(runs, &table, build_line_text);
         self.runs = runs;
         self.mcids = mcids;
@@ -1085,6 +1097,8 @@ impl LayoutPage {
                 rise: clamp_i32(glyph.rise),
                 italic_angle_mdeg: 0,
                 vertical: glyph.vertical,
+                band_top: glyph.bbox_tight.top - glyph.origin.y,
+                band_bottom: glyph.bbox_tight.bottom - glyph.origin.y,
                 metric_bits: GlyphStyle::compute_metrics(glyph.trm, glyph.vertical),
             };
             let style_id = self.intern_style(style);
@@ -1319,6 +1333,7 @@ fn build_runs(
     table: &GlyphTable<'_>,
     fonts: &[std::sync::Arc<str>],
     compact_text: bool,
+    pdfium: bool,
 ) -> Vec<TextRun> {
     let texts = &table.texts;
     let mut runs: Vec<TextRun> = Vec::with_capacity(table.len() / 8 + 1);
@@ -1346,7 +1361,8 @@ fn build_runs(
                     && run.vertical == style.vertical
                     && run.dir == glyph.dir
                     && run.orientation == orientation
-                    && run.mcid == style.mcid() =>
+                    && run.mcid == style.mcid()
+                    && (!pdfium || run.show_object == style.show_object) =>
             {
                 if is_zero_width_mark {
                     true
@@ -1380,6 +1396,7 @@ fn build_runs(
                             trailing_space,
                             glyph.starts_with_space(),
                             table.glyph(anchor).ends_with_space(),
+                            !pdfium,
                         ),
                         None => false,
                     }
@@ -1404,10 +1421,18 @@ fn build_runs(
                 }
             }
             if !compact_text || !run.compact {
+                if pdfium
+                    && glyph.flags.synthetic_space_before()
+                    && !run.text.ends_with(' ')
+                {
+                    run.text.push(' ');
+                }
                 push_glyph_text(texts, glyph.text, &mut run.text);
             }
             run.advance.x += advance.x;
             run.advance.y += advance.y;
+            run.band_top = run.band_top.max(style.band_top);
+            run.band_bottom = run.band_bottom.min(style.band_bottom);
             if !glyph.is_invisible() {
                 run.rise = i64::from(style.rise);
             }
@@ -1417,6 +1442,9 @@ fn build_runs(
             let mut text = String::new();
             if !compact_text {
                 text = String::with_capacity(128);
+                if pdfium && glyph.flags.synthetic_space_before() {
+                    text.push(' ');
+                }
                 push_glyph_text(texts, glyph.text, &mut text);
             }
             runs.push(TextRun {
@@ -1444,6 +1472,8 @@ fn build_runs(
                 dir: glyph.dir,
                 vertical: style.vertical,
                 rise: i64::from(style.rise),
+                band_top: style.band_top,
+                band_bottom: style.band_bottom,
                 orientation,
                 glyph_start: index as u32,
                 glyph_len: 1,
@@ -1502,6 +1532,7 @@ fn continues_chunk(
     trailing_space: bool,
     glyph_starts_space: bool,
     anchor_ends_space: bool,
+    synthetic_spaces: bool,
 ) -> bool {
     let anchor_style = table.style(anchor);
     let anchor_origin = table.origin(anchor);
@@ -1528,7 +1559,8 @@ fn continues_chunk(
         return false;
     }
     let gap = advance_x;
-    if gap > (0.102 * size_h) as Coord
+    if synthetic_spaces
+        && gap > (0.102 * size_h) as Coord
         && gap <= (0.6 * size_h) as Coord
         && !glyph_starts_space
         && !anchor_ends_space
@@ -2275,6 +2307,8 @@ mod tests {
             italic_angle_mdeg: 0,
             text_object: 1,
             show_object: 1,
+            band_top: 8 * m,
+            band_bottom: -2 * m,
             mcid: None,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),

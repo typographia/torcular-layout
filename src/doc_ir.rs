@@ -2942,6 +2942,8 @@ mod tests {
             pending_space: false,
             spaces: [0; 2],
             compact: false,
+            band_top: 0,
+            band_bottom: 0,
         });
         let mcid_start = page.mcids.len() as u32;
         Line {
