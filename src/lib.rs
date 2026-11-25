@@ -704,12 +704,30 @@ pub struct TextItem {
     /// restricted to the four axis-aligned values.
     pub angle_deg: f64,
     pub dir: TextDirection,
+    /// Simple strong-direction level: 0 for LTR, 1 for RTL.  Full UBA
+    /// levels remain a property of line grouping.
+    pub bidi_level: u8,
     pub vertical: bool,
     pub text_object: u32,
     pub show_object: u32,
     pub mcid: Option<u32>,
     pub glyph_start: u32,
     pub glyph_len: u32,
+}
+
+/// One item-level line: items sharing a writing axis and baseline.  Built
+/// from [`TextItem`]s, so it keeps a continuous angle and can split at a
+/// column gap (a same-baseline left/right pair is two lines, not one).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TextItemLine {
+    /// Indices into [`LayoutPage::text_items`].
+    pub items: Vec<u32>,
+    pub text: String,
+    pub origin: [f64; 2],
+    pub advance: [f64; 2],
+    pub angle_deg: f64,
+    pub vertical: bool,
+    pub rtl: bool,
 }
 
 /// A line of text sharing one baseline.
@@ -1023,6 +1041,7 @@ impl LayoutPage {
                     matrix: [a, b, c, d, x, y],
                     angle_deg,
                     dir: run.dir,
+                    bidi_level: u8::from(run.dir == TextDirection::Rtl),
                     vertical: run.vertical,
                     text_object: run.text_object,
                     show_object: run.show_object,
@@ -1032,6 +1051,100 @@ impl LayoutPage {
                 })
             })
             .collect()
+    }
+
+    /// Group items into lines by writing axis and baseline, splitting on a
+    /// column-sized gap.  This is the item-level replacement for the old
+    /// run-only grouping: slanted text keeps its angle, mixed writing modes
+    /// stay separate, and a two-column row is not merged into one line.
+    pub fn text_item_lines(&self) -> Vec<TextItemLine> {
+        use std::collections::BTreeMap;
+        let items = self.text_items();
+        let mut buckets: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let angle = if item.vertical {
+                90.0
+            } else {
+                item.angle_deg.rem_euclid(180.0)
+            };
+            let bucket = (angle / 2.0).round() as i32;
+            let radians = angle.to_radians();
+            let baseline = -radians.sin() * item.origin[0] + radians.cos() * item.origin[1];
+            let key = (baseline / 0.5).round() as i32;
+            buckets.entry((bucket, key)).or_default().push(index);
+        }
+        let project = |item: &TextItem, ux: f64, uy: f64| item.origin[0] * ux + item.origin[1] * uy;
+        let mut lines = Vec::new();
+        for ((bucket, _), mut ids) in buckets {
+            let angle = f64::from(bucket) * 2.0;
+            let radians = angle.to_radians();
+            let (ux, uy) = (radians.cos(), radians.sin());
+            let vertical = items[ids[0]].vertical;
+            ids.sort_by(|a, b| {
+                project(&items[*a], ux, uy)
+                    .partial_cmp(&project(&items[*b], ux, uy))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut start = 0;
+            for k in 1..=ids.len() {
+                let split = if k == ids.len() {
+                    true
+                } else {
+                    let left = &items[ids[k - 1]];
+                    let right = &items[ids[k]];
+                    let left_end =
+                        project(left, ux, uy) + left.advance[0] * ux + left.advance[1] * uy;
+                    let right_start = project(right, ux, uy);
+                    let font = left.font_size.max(right.font_size).max(1.0);
+                    right_start - left_end > 1.5 * font
+                };
+                if !split {
+                    continue;
+                }
+                let slice = &ids[start..k];
+                let mut text = String::new();
+                let mut advance_end = project(&items[slice[0]], ux, uy);
+                for (position, id) in slice.iter().enumerate() {
+                    let item = &items[*id];
+                    if position > 0 {
+                        let previous = &items[slice[position - 1]];
+                        let previous_end = project(previous, ux, uy)
+                            + previous.advance[0] * ux
+                            + previous.advance[1] * uy;
+                        let start = project(item, ux, uy);
+                        let font = item.font_size.max(1.0);
+                        if start - previous_end > 0.25 * font {
+                            text.push(' ');
+                        }
+                    }
+                    text.push_str(&item.text);
+                    advance_end = project(item, ux, uy)
+                        + item.advance[0] * ux
+                        + item.advance[1] * uy;
+                }
+                let first = &items[slice[0]];
+                let last = &items[*slice.last().unwrap()];
+                let end_x = last.origin[0] + last.advance[0];
+                let end_y = last.origin[1] + last.advance[1];
+                let rtl = slice
+                    .iter()
+                    .filter(|id| items[**id].dir == TextDirection::Rtl)
+                    .count()
+                    * 2
+                    > slice.len();
+                lines.push(TextItemLine {
+                    items: slice.iter().map(|id| *id as u32).collect(),
+                    text,
+                    origin: first.origin,
+                    advance: [end_x - first.origin[0], end_y - first.origin[1]],
+                    angle_deg: angle,
+                    vertical,
+                    rtl,
+                });
+                start = k;
+            }
+        }
+        lines
     }
 
     /// The contiguous runs of one line.
@@ -2428,6 +2541,51 @@ mod tests {
         assert!((vertical.angle_deg - 90.0).abs() < 1e-9);
         assert_eq!(horizontal.text, "A");
         assert_eq!(vertical.text, "V");
+    }
+
+    #[test]
+    fn text_item_lines_split_a_column_gap() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![
+            glyph_at_size("A", 50 * m, 200 * m, 12),
+            glyph_at_size("B", 62 * m, 200 * m, 12),
+            glyph_at_size("C", 300 * m, 200 * m, 12),
+        ]);
+        page.group();
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "A B");
+        assert_eq!(lines[1].text, "C");
+    }
+
+    #[test]
+    fn text_item_lines_keep_mixed_modes_separate() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut vertical = glyph_at_size("V", 200 * m, 200 * m, 12);
+        vertical.vertical = true;
+        vertical.trm = [0, 12 * m, -12 * m, 0];
+        vertical.advance = Point::new(0, -12 * m);
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![glyph_at_size("A", 100 * m, 200 * m, 12), vertical]);
+        page.group();
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().any(|line| line.vertical));
+        assert!(lines.iter().any(|line| !line.vertical));
+    }
+
+    #[test]
+    fn text_item_lines_keep_the_slanted_angle() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut slanted = glyph_at_size("S", 100 * m, 200 * m, 12);
+        slanted.trm = [12 * m, 36 * m / 10, 0, 12 * m];
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![slanted]);
+        page.group();
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0].angle_deg - 16.0).abs() <= 1.0, "angle={}", lines[0].angle_deg);
     }
 
     #[test]
