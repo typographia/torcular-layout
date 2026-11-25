@@ -73,7 +73,7 @@ impl LayoutPage {
             return TextPage::default();
         }
         let table = self.table();
-        let mut runs = build_runs(&table, &self.fonts, false, true);
+        let mut runs = build_runs(&table, &self.fonts, false, true, true);
         // pdfium computes the page's writing direction from every text object
         // before duplicate suppression, so do the same before filtering runs.
         let page_mode = page_textline_direction(&runs, &table, &self.page_box);
@@ -95,13 +95,7 @@ impl LayoutPage {
         if self.glyphs.is_empty() {
             return TextPage::default();
         }
-        let table = self.table();
-        let runs = if self.runs.is_empty() {
-            build_runs(&table, &self.fonts, false, true)
-        } else {
-            self.runs.clone()
-        };
-        let items = self.text_items_from_runs(&runs);
+        let items = self.text_items();
         let item_lines = self.text_item_lines_from(&items, f64::INFINITY);
         let mut lines = Vec::new();
         for line in item_lines {
@@ -188,7 +182,7 @@ impl LayoutPage {
             return Vec::new();
         }
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, false, false);
+        let runs = build_runs(&table, &self.fonts, false, false, true);
         let mut chunks: Vec<TextChunk> = Vec::new();
         let mut previous: Option<usize> = None;
         for (index, run) in runs.iter().enumerate() {
@@ -289,7 +283,7 @@ impl LayoutPage {
             return Vec::new();
         }
         let table = self.table();
-        build_runs(&table, &self.fonts, false, true)
+        build_runs(&table, &self.fonts, false, true, true)
     }
 
     /// Build the page's lines in pdfcraft's Flow reading order: segments,

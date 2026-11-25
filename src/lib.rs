@@ -1027,7 +1027,21 @@ impl LayoutPage {
     /// preserves slant/shear.  Mixed writing modes are returned as separate
     /// items rather than being dropped by line grouping.
     pub fn text_items(&self) -> Vec<TextItem> {
-        self.text_items_from_runs(&self.runs)
+        if self.glyphs.is_empty() {
+            return Vec::new();
+        }
+        // Item boundaries follow pdf.js text chunking, not pdfium's text-page
+        // grouping: consecutive show operations that keep the same font,
+        // size, writing mode, direction and marked-content id stay one item.
+        // Splitting on the show object (pdfium's grouping) turned a single
+        // word such as "Outline" into "O" + "utline".
+        let table = self.table();
+        // No split on the per-glyph bidi direction: a neutral space between
+        // two RTL words is LTR by itself, and pdf.js keeps one text chunk for
+        // the whole line (bidi is applied to the chunk, not used as a chunk
+        // boundary).
+        let runs = build_runs(&table, &self.fonts, false, false, false);
+        self.text_items_from_runs(&runs)
     }
 
     fn text_items_from_runs(&self, runs: &[TextRun]) -> Vec<TextItem> {
@@ -1048,8 +1062,16 @@ impl LayoutPage {
                 } else {
                     b.atan2(a).to_degrees()
                 };
+                let raw = self.run_text(run).into_owned();
+                // pdf.js reports the chunk in logical order and derives the
+                // item direction from the first strong character
+                // (runBidiTransform -> bidi(text, -1)).  The painted glyph
+                // order is visual, so reorder it here, exactly as the line
+                // text path does.
+                let dir = item_direction(&raw, run.dir);
+                let text = logical_line_text(raw);
                 Some(TextItem {
-                    text: self.run_text(run).into_owned(),
+                    text,
                     font: run.font.to_string(),
                     font_size: run.font_size as f64 / SCALE,
                     origin: [x, y],
@@ -1059,8 +1081,8 @@ impl LayoutPage {
                     ],
                     matrix: [a, b, c, d, x, y],
                     angle_deg,
-                    dir: run.dir,
-                    bidi_level: u8::from(run.dir == TextDirection::Rtl),
+                    dir,
+                    bidi_level: u8::from(dir == TextDirection::Rtl),
                     vertical: run.vertical,
                     text_object: run.text_object,
                     show_object: run.show_object,
@@ -1076,24 +1098,24 @@ impl LayoutPage {
             .collect::<Vec<_>>();
         // EOL is a comparison with the next painted item, not a raw operator
         // at the time it happened: a superscript/return-to-baseline move must
-        // not end the line when the next item sits on the same baseline.
+        // not end the line when the next item sits on the same baseline.  Use
+        // the same positional rule as run building.
         let mut eol = vec![false; items.len()];
         for index in 0..items.len().saturating_sub(1) {
             let current = &items[index];
             let next = &items[index + 1];
             let radians = current.angle_deg.to_radians();
-            let (ux, uy) = (radians.cos(), radians.sin());
-            let dx = next.origin[0] - current.origin[0];
-            let dy = next.origin[1] - current.origin[1];
-            let normal = (-dx * uy + dy * ux).abs();
-            let mut axis_delta = (next.angle_deg - current.angle_deg).rem_euclid(180.0);
-            if axis_delta > 90.0 {
-                axis_delta = 180.0 - axis_delta;
-            }
-            let font = current.font_size.max(next.font_size).max(1.0);
-            eol[index] = next.vertical != current.vertical
-                || axis_delta > 5.0
-                || normal > 0.5 * font;
+            let next_radians = next.angle_deg.to_radians();
+            eol[index] = text_line_break(
+                current.origin,
+                (radians.cos(), radians.sin()),
+                current.vertical,
+                current.font_size,
+                next.origin,
+                (next_radians.cos(), next_radians.sin()),
+                next.vertical,
+                next.font_size,
+            );
         }
         for (item, eol) in items.iter_mut().zip(eol) {
             item.eol = eol;
@@ -1383,7 +1405,7 @@ impl LayoutPage {
         }
 
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, !build_line_text, false);
+        let runs = build_runs(&table, &self.fonts, !build_line_text, false, true);
         let (lines, runs, mcids) = build_lines(runs, &table, build_line_text);
         self.runs = runs;
         self.mcids = mcids;
@@ -1650,11 +1672,43 @@ fn glyph_first_char(texts: &[std::sync::Arc<str>], text: GlyphText) -> char {
         .unwrap_or_else(|| checked_text(texts, text.as_id().unwrap_or(0)).chars().next().unwrap_or(' '))
 }
 
+/// A rule-based line break between two painted text positions.  This is the
+/// single source of truth for both run building and `TextItem::eol`: a line
+/// ends when the writing mode changes, the writing axis turns by more than
+/// 5 degrees, or the next origin sits more than half an em off the previous
+/// baseline.  It looks at the painted position, not at the operator that
+/// produced it: an identity `Tm` followed by a `Td` back to the same
+/// baseline is not a line break.
+fn text_line_break(
+    previous_origin: [f64; 2],
+    previous_axis: (f64, f64),
+    previous_vertical: bool,
+    previous_font: f64,
+    origin: [f64; 2],
+    axis: (f64, f64),
+    vertical: bool,
+    font: f64,
+) -> bool {
+    if previous_vertical != vertical {
+        return true;
+    }
+    let dot = (previous_axis.0 * axis.0 + previous_axis.1 * axis.1).clamp(-1.0, 1.0);
+    if dot.acos().to_degrees() > 5.0 {
+        return true;
+    }
+    let dx = origin[0] - previous_origin[0];
+    let dy = origin[1] - previous_origin[1];
+    let normal = (-dx * previous_axis.1 + dy * previous_axis.0).abs();
+    let em = previous_font.max(font).max(1.0);
+    normal > 0.5 * em
+}
+
 fn build_runs(
     table: &GlyphTable<'_>,
     fonts: &[std::sync::Arc<str>],
     compact_text: bool,
     pdfium: bool,
+    split_on_dir: bool,
 ) -> Vec<TextRun> {
     let texts = &table.texts;
     let mut runs: Vec<TextRun> = Vec::with_capacity(table.len() / 8 + 1);
@@ -1675,15 +1729,30 @@ fn build_runs(
         let first_char = glyph_first_char(texts, glyph.text);
         let is_zero_width_mark = !first_char.is_ascii()
             && unicode_bidi::bidi_class(first_char) == unicode_bidi::BidiClass::NSM;
+        let breaks_line = index > 0 && {
+            let previous = table.glyph(index - 1);
+            let previous_style = &table.styles[previous.style as usize];
+            let previous_origin = table.origin(index - 1);
+            text_line_break(
+                [previous_origin.x as f64, previous_origin.y as f64],
+                previous_style.axis(),
+                previous_style.vertical,
+                previous_style.font_size as f64,
+                [origin.x as f64, origin.y as f64],
+                style.axis(),
+                style.vertical,
+                style.font_size as f64,
+            )
+        };
         let continues = match runs.last_mut() {
             Some(run)
                 if run.font_id == style.font
                     && run.tfs == i64::from(style.tfs)
                     && run.vertical == style.vertical
-                    && run.dir == glyph.dir
+                    && (!split_on_dir || run.dir == glyph.dir)
                     && run.orientation == orientation
                     && run.mcid == style.mcid()
-                    && !(index > 0 && table.glyph(index - 1).flags.eol())
+                    && !breaks_line
                     && (!pdfium || run.show_object == style.show_object) =>
             {
                 if is_zero_width_mark {
@@ -1956,6 +2025,20 @@ fn run_visual_projection(run: &TextRun, axis: (f64, f64), table: &GlyphTable<'_>
             || axis_projection(run.origin, axis),
             |(index, _)| axis_projection(table.origin(index), axis),
         )
+}
+
+/// Direction of a text chunk from its first strong character (pdf.js
+/// `bidi(text, -1)`); neutrals alone keep the run's fallback direction.
+fn item_direction(text: &str, fallback: TextDirection) -> TextDirection {
+    use unicode_bidi::{bidi_class, BidiClass};
+    for ch in text.chars() {
+        match bidi_class(ch) {
+            BidiClass::R | BidiClass::AL => return TextDirection::Rtl,
+            BidiClass::L => return TextDirection::Ltr,
+            _ => {}
+        }
+    }
+    fallback
 }
 
 fn logical_line_text(text: String) -> String {
@@ -2622,6 +2705,53 @@ mod tests {
         assert!((vertical.angle_deg - 90.0).abs() < 1e-9);
         assert_eq!(horizontal.text, "A");
         assert_eq!(vertical.text, "V");
+    }
+
+    #[test]
+    fn text_items_merge_consecutive_show_operations() {
+        // pdf.js keeps one text chunk across consecutive Tj/TJ in the same
+        // style; pdfium's text page groups per show object.  The item layer
+        // follows pdf.js.
+        let m = MICRO_POINTS_PER_POINT;
+        let mut first = glyph_at_size("A", 50 * m, 200 * m, 12);
+        first.text_object = 1;
+        let mut second = glyph_at_size("B", 57 * m, 200 * m, 12);
+        second.text_object = 2;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        page.group();
+
+        let items = page.text_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "AB");
+        assert_eq!(items[0].glyph_len, 2);
+    }
+
+    #[test]
+    fn text_items_do_not_split_on_neutral_direction() {
+        // The space between two RTL words is a neutral character whose own
+        // direction is LTR; it must not start a new item.
+        let m = MICRO_POINTS_PER_POINT;
+        let first = glyph_at_size("A", 50 * m, 200 * m, 12);
+        let mut second = glyph_at_size("B", 57 * m, 200 * m, 12);
+        second.dir = TextDirection::Rtl;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        page.group();
+
+        assert_eq!(page.text_items().len(), 1);
+    }
+
+    #[test]
+    fn item_direction_uses_the_first_strong_character() {
+        assert_eq!(
+            item_direction("123", TextDirection::Ltr),
+            TextDirection::Ltr
+        );
+        assert_eq!(
+            item_direction("123 \u{0627}", TextDirection::Ltr),
+            TextDirection::Rtl
+        );
     }
 
     #[test]
