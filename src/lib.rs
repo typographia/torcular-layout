@@ -683,6 +683,35 @@ impl TextRun {
     }
 }
 
+/// One shaped text item in PDF user space.  This is the item-level text
+/// layer: unlike [`TextRun`] it does not quantise the writing axis to
+/// 0/90/180/270, so slanted and sheared text keeps its full matrix.  Items
+/// from mixed horizontal and vertical text coexist; line grouping is a
+/// separate, later step.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TextItem {
+    pub text: String,
+    pub font: String,
+    pub font_size: f64,
+    /// Item origin in PDF points.
+    pub origin: [f64; 2],
+    /// Advance vector in PDF points.
+    pub advance: [f64; 2],
+    /// Full text rendering matrix `[a b c d e f]` in PDF points; `e/f` are
+    /// the origin.  Slanted text keeps its non-zero `b`/`c`.
+    pub matrix: [f64; 6],
+    /// Angle of the text-space x axis in degrees, from the matrix; not
+    /// restricted to the four axis-aligned values.
+    pub angle_deg: f64,
+    pub dir: TextDirection,
+    pub vertical: bool,
+    pub text_object: u32,
+    pub show_object: u32,
+    pub mcid: Option<u32>,
+    pub glyph_start: u32,
+    pub glyph_len: u32,
+}
+
 /// A line of text sharing one baseline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
@@ -957,6 +986,52 @@ impl LayoutPage {
     #[inline]
     pub fn glyph_bbox(&self, index: usize) -> Rect {
         self.bboxes[index]
+    }
+
+    /// Build the item-level text layer.  Runs are split by font, size,
+    /// direction, writing mode and show object, so one item carries one
+    /// shaped slice; the full matrix comes from the run's first glyph and
+    /// preserves slant/shear.  Mixed writing modes are returned as separate
+    /// items rather than being dropped by line grouping.
+    pub fn text_items(&self) -> Vec<TextItem> {
+        const SCALE: f64 = 1_000_000.0;
+        self.runs
+            .iter()
+            .filter_map(|run| {
+                let view = self.glyph(run.glyph_start as usize)?;
+                let [a, b, c, d] = view.style.trm;
+                let a = a as f64 / SCALE;
+                let b = b as f64 / SCALE;
+                let c = c as f64 / SCALE;
+                let d = d as f64 / SCALE;
+                let x = view.origin.x as f64 / SCALE;
+                let y = view.origin.y as f64 / SCALE;
+                let angle_deg = if a == 0.0 && b == 0.0 {
+                    0.0
+                } else {
+                    b.atan2(a).to_degrees()
+                };
+                Some(TextItem {
+                    text: self.run_text(run).into_owned(),
+                    font: run.font.to_string(),
+                    font_size: run.font_size as f64 / SCALE,
+                    origin: [x, y],
+                    advance: [
+                        run.advance.x as f64 / SCALE,
+                        run.advance.y as f64 / SCALE,
+                    ],
+                    matrix: [a, b, c, d, x, y],
+                    angle_deg,
+                    dir: run.dir,
+                    vertical: run.vertical,
+                    text_object: run.text_object,
+                    show_object: run.show_object,
+                    mcid: run.mcid,
+                    glyph_start: run.glyph_start,
+                    glyph_len: run.glyph_len,
+                })
+            })
+            .collect()
     }
 
     /// The contiguous runs of one line.
@@ -2312,6 +2387,47 @@ mod tests {
             .map(|run| run.text.as_str())
             .collect();
         assert_eq!(text, "Adobe®.");
+    }
+
+    #[test]
+    fn text_items_keep_a_slanted_matrix() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut slanted = glyph_at_size("Hi", 100 * m, 200 * m, 12);
+        slanted.trm = [12 * m, 36 * m / 10, 0, 12 * m];
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![slanted]);
+        page.group();
+
+        let items = page.text_items();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        assert!((item.matrix[0] - 12.0).abs() < 1e-9);
+        assert!((item.matrix[1] - 3.6).abs() < 1e-9);
+        assert!((item.angle_deg - 3.6f64.atan2(12.0).to_degrees()).abs() < 1e-9);
+        assert!(!item.vertical);
+        assert_eq!(item.text, "Hi");
+    }
+
+    #[test]
+    fn text_items_keep_mixed_horizontal_and_vertical_runs() {
+        let m = MICRO_POINTS_PER_POINT;
+        let horizontal = glyph_at_size("A", 100 * m, 200 * m, 12);
+        let mut vertical = glyph_at_size("V", 200 * m, 200 * m, 12);
+        vertical.vertical = true;
+        vertical.trm = [0, 12 * m, -12 * m, 0];
+        vertical.advance = Point::new(0, -12 * m);
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![horizontal, vertical]);
+        page.group();
+
+        let items = page.text_items();
+        assert_eq!(items.len(), 2);
+        let horizontal = items.iter().find(|item| !item.vertical).unwrap();
+        let vertical = items.iter().find(|item| item.vertical).unwrap();
+        assert!((horizontal.angle_deg - 0.0).abs() < 1e-9);
+        assert!((vertical.angle_deg - 90.0).abs() < 1e-9);
+        assert_eq!(horizontal.text, "A");
+        assert_eq!(vertical.text, "V");
     }
 
     #[test]
