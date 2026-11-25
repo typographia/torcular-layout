@@ -1795,6 +1795,7 @@ fn build_runs(
                             table,
                             run.dir,
                             axis,
+                            style.vertical,
                             anchor,
                             ws_before,
                             index,
@@ -1928,10 +1929,24 @@ fn last_visible_glyph(run: &TextRun, table: &GlyphTable<'_>) -> Option<usize> {
     })
 }
 
+/// pdf.js `applyInverseRotation` (evaluator.js:2740-2748): project a device
+/// position back onto the glyph's own writing axes.
+fn apply_inverse_rotation(position: [f64; 2], linear: [f64; 4]) -> [f64; 2] {
+    let scale = linear[0].hypot(linear[1]);
+    if scale == 0.0 {
+        return position;
+    }
+    [
+        (linear[0] * position[0] + linear[1] * position[1]) / scale,
+        (linear[2] * position[0] + linear[3] * position[1]) / scale,
+    ]
+}
+
 fn continues_chunk(
     table: &GlyphTable<'_>,
     dir: TextDirection,
     axis: (f64, f64),
+    vertical: bool,
     anchor: usize,
     ws_before: bool,
     glyph: usize,
@@ -1954,17 +1969,75 @@ fn continues_chunk(
     const VERTICAL_SHIFT_RATIO: f64 = 0.25;
 
     let anchor_style = table.style(anchor);
+    let glyph_style = table.style(glyph);
     let anchor_origin = table.origin(anchor);
     let anchor_pen = table.pen(anchor);
     let glyph_origin = table.origin(glyph);
     let size_h = anchor_style.size_h().max(1_000.0) as f64 / SCALE;
     let height = anchor_style.size_v().max(1_000.0) as f64 / SCALE;
-    let advance_x = ((glyph_origin.x - (anchor_origin.x + anchor_pen.x)) as f64 * axis.0
-        + (glyph_origin.y - (anchor_origin.y + anchor_pen.y)) as f64 * axis.1)
-        / SCALE;
-    let advance_y = ((glyph_origin.x - anchor_origin.x) as f64 * (-axis.1)
-        + (glyph_origin.y - anchor_origin.y) as f64 * axis.0)
-        / SCALE;
+    let (advance_x, advance_y) = if vertical {
+        // Vertical writing is compared along the run axis; the per-glyph
+        // projection below is pdf.js's horizontal branch.
+        let advance_x = ((glyph_origin.x - (anchor_origin.x + anchor_pen.x)) as f64 * axis.0
+            + (glyph_origin.y - (anchor_origin.y + anchor_pen.y)) as f64 * axis.1)
+            / SCALE;
+        let advance_y = ((glyph_origin.x - anchor_origin.x) as f64 * (-axis.1)
+            + (glyph_origin.y - anchor_origin.y) as f64 * axis.0)
+            / SCALE;
+        (advance_x, advance_y)
+    } else {
+        // pdf.js compareWithLastPosition: invert each glyph's own transform
+        // before comparing, so text on an arch or with per-glyph shear is
+        // measured in the glyph's local frame.  Axis-aligned text falls into
+        // the 0/90/180/270 cases and keeps the plain device delta.
+        // Work in micro-points and divide once at the end: subtracting
+        // already-divided points adds noise exactly at the 0.6 em window
+        // boundary (7.2 pt must stay 7.2 to flush like pdf.js).
+        let mut pos = [glyph_origin.x as f64, glyph_origin.y as f64];
+        let mut last = [
+            (anchor_origin.x + anchor_pen.x) as f64,
+            (anchor_origin.y + anchor_pen.y) as f64,
+        ];
+        let current = [
+            glyph_style.trm[0] as f64,
+            glyph_style.trm[1] as f64,
+            glyph_style.trm[2] as f64,
+            glyph_style.trm[3] as f64,
+        ];
+        let previous = [
+            anchor_style.trm[0] as f64,
+            anchor_style.trm[1] as f64,
+            anchor_style.trm[2] as f64,
+            anchor_style.trm[3] as f64,
+        ];
+        let rotate = if current[0] != 0.0 && current[1] == 0.0 && current[2] == 0.0 {
+            Some(if current[0] > 0.0 { 0 } else { 180 })
+        } else if current[1] != 0.0 && current[0] == 0.0 && current[3] == 0.0 {
+            Some(if current[1] > 0.0 { 90 } else { 270 })
+        } else {
+            None
+        };
+        match rotate {
+            Some(0) => {}
+            Some(90) => {
+                pos.swap(0, 1);
+                last.swap(0, 1);
+            }
+            Some(180) => {
+                pos = [-pos[0], -pos[1]];
+                last = [-last[0], -last[1]];
+            }
+            Some(270) => {
+                pos = [-pos[1], -pos[0]];
+                last = [-last[1], -last[0]];
+            }
+            _ => {
+                pos = apply_inverse_rotation(pos, current);
+                last = apply_inverse_rotation(last, previous);
+            }
+        }
+        ((pos[0] - last[0]) / SCALE, (pos[1] - last[1]) / SCALE)
+    };
     let backward = match dir {
         TextDirection::Rtl => advance_x > NEGATIVE_SPACE_FACTOR * size_h,
         _ => advance_x < -NEGATIVE_SPACE_FACTOR * size_h,
@@ -2759,6 +2832,30 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "AB");
         assert_eq!(items[0].glyph_len, 2);
+    }
+
+    #[test]
+    fn item_gap_uses_each_glyph_own_transform() {
+        // pdf.js compareWithLastPosition applies the inverse of each glyph's
+        // transform before comparing positions.  Two glyphs on the same
+        // baseline with opposite shear project to very different local
+        // positions, so the chunk flushes; equal shear keeps it.
+        let m = MICRO_POINTS_PER_POINT;
+        let mut first = glyph_at_size("A", 50 * m, 200 * m, 12);
+        first.trm = [12 * m, 0, -6 * m, 12 * m];
+        let mut second = glyph_at_size("A", 57 * m, 200 * m, 12);
+        second.trm = [12 * m, 0, 6 * m, 12 * m];
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second.clone()]);
+        page.group();
+        assert_eq!(page.text_items().len(), 2);
+
+        let mut third = glyph_at_size("A", 64 * m, 200 * m, 12);
+        third.trm = [12 * m, 0, 6 * m, 12 * m];
+        let mut same = LayoutPage::new(1, PageBox::default());
+        same.set_glyphs(vec![second, third]);
+        same.group();
+        assert_eq!(same.text_items().len(), 1);
     }
 
     #[test]
