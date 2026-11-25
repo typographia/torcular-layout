@@ -73,7 +73,7 @@ impl LayoutPage {
             return TextPage::default();
         }
         let table = self.table();
-        let mut runs = build_runs(&table, &self.fonts, false, true, true);
+        let mut runs = build_runs(&table, &self.fonts, false, true, true, false);
         // pdfium computes the page's writing direction from every text object
         // before duplicate suppression, so do the same before filtering runs.
         let page_mode = page_textline_direction(&runs, &table, &self.page_box);
@@ -182,7 +182,7 @@ impl LayoutPage {
             return Vec::new();
         }
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, false, false, true);
+        let runs = build_runs(&table, &self.fonts, false, false, true, false);
         let mut chunks: Vec<TextChunk> = Vec::new();
         let mut previous: Option<usize> = None;
         for (index, run) in runs.iter().enumerate() {
@@ -283,7 +283,7 @@ impl LayoutPage {
             return Vec::new();
         }
         let table = self.table();
-        build_runs(&table, &self.fonts, false, true, true)
+        build_runs(&table, &self.fonts, false, true, true, false)
     }
 
     /// Build the page's lines in pdfcraft's Flow reading order: segments,
@@ -1208,6 +1208,7 @@ mod tests {
             text: GlyphText::char(text),
             text_object: 1,
             mcid: crate::NO_MCID,
+            marked: 0,
             font: 0,
             font_size: size * m,
             tfs: size * m,
@@ -1453,6 +1454,7 @@ mod tests {
             text: GlyphText::char(text),
             text_object: 1,
             mcid: crate::NO_MCID,
+            marked: 0,
             font: 0,
             font_size: size * m,
             tfs: size * m,
@@ -1497,6 +1499,7 @@ mod tests {
             text: GlyphText::char(text),
             text_object: 1,
             mcid: crate::NO_MCID,
+            marked: 0,
             font: 0,
             font_size: size * m,
             fill_rgb: [0, 0, 0],

@@ -291,6 +291,8 @@ pub struct GlyphStyle {
     /// groups characters by `CPDF_TextObject`, which is one show operation.
     pub show_object: u32,
     pub mcid: u32,
+    /// Marked-content boundary epoch; see [`Glyph::marked`].
+    pub marked: u32,
     pub tfs: i32,
     pub rise: i32,
     /// The face's /FontDescriptor /ItalicAngle in millidegrees (0 =
@@ -551,6 +553,11 @@ pub struct Glyph {
     pub trm: [Coord; 4],
     pub bbox_tight: Rect,
     pub dir: TextDirection,
+    /// Marked-content boundary epoch.  Every `BMC`/`BDC`/`EMC` increments a
+    /// page counter, and glyphs painted under different values never share a
+    /// text chunk: pdf.js flushes its chunk at each marked-content operator,
+    /// even when the block has no `MCID`.
+    pub marked: u32,
     pub vertical: bool,
     pub rise: Coord,
     pub flags: GlyphFlags,
@@ -591,6 +598,9 @@ pub struct TextRun {
     /// Marked-content id shared by every glyph of the run; structure
     /// boundaries split runs.  `None` outside marked content.
     pub mcid: Option<u32>,
+    /// Marked-content boundary epoch shared by every glyph of the run; see
+    /// [`Glyph::marked`].  Only the item layer splits on it.
+    pub marked: u32,
     pub origin: Point,
     pub advance: Point,
     pub dir: TextDirection,
@@ -1040,7 +1050,7 @@ impl LayoutPage {
         // two RTL words is LTR by itself, and pdf.js keeps one text chunk for
         // the whole line (bidi is applied to the chunk, not used as a chunk
         // boundary).
-        let runs = build_runs(&table, &self.fonts, false, false, false);
+        let runs = build_runs(&table, &self.fonts, false, false, false, true);
         self.text_items_from_runs(&runs)
     }
 
@@ -1405,7 +1415,7 @@ impl LayoutPage {
         }
 
         let table = self.table();
-        let runs = build_runs(&table, &self.fonts, !build_line_text, false, true);
+        let runs = build_runs(&table, &self.fonts, !build_line_text, false, true, false);
         let (lines, runs, mcids) = build_lines(runs, &table, build_line_text);
         self.runs = runs;
         self.mcids = mcids;
@@ -1429,6 +1439,7 @@ impl LayoutPage {
                 text_object: glyph.text_object,
                 show_object: glyph.text_object,
                 mcid: glyph.mcid,
+                marked: glyph.marked,
                 tfs: clamp_i32(glyph.tfs),
                 rise: clamp_i32(glyph.rise),
                 italic_angle_mdeg: 0,
@@ -1709,6 +1720,7 @@ fn build_runs(
     compact_text: bool,
     pdfium: bool,
     split_on_dir: bool,
+    split_on_marked: bool,
 ) -> Vec<TextRun> {
     let texts = &table.texts;
     let mut runs: Vec<TextRun> = Vec::with_capacity(table.len() / 8 + 1);
@@ -1752,6 +1764,7 @@ fn build_runs(
                     && (!split_on_dir || run.dir == glyph.dir)
                     && run.orientation == orientation
                     && run.mcid == style.mcid()
+                    && (!split_on_marked || run.marked == style.marked)
                     && !breaks_line
                     && (!pdfium || run.show_object == style.show_object) =>
             {
@@ -1859,6 +1872,7 @@ fn build_runs(
                 text_object: style.text_object,
                 show_object: style.show_object,
                 mcid: style.mcid(),
+                marked: style.marked,
                 fill_rgb: style.fill_rgb,
                 origin,
                 advance,
@@ -2487,6 +2501,7 @@ mod tests {
             text: GlyphText::id(test_intern_text(text)),
             text_object: 1,
             mcid: NO_MCID,
+            marked: 0,
             font: test_intern_font("F1"),
             font_size: 12 * MICRO_POINTS_PER_POINT,
             tfs: 12 * MICRO_POINTS_PER_POINT,
@@ -2728,6 +2743,25 @@ mod tests {
     }
 
     #[test]
+    fn text_items_split_at_marked_content_boundaries() {
+        // pdf.js flushes its text chunk at every BMC/BDC/EMC, including
+        // blocks without an MCID (octest.pdf: two /OC BDC sections).
+        let m = MICRO_POINTS_PER_POINT;
+        let mut first = glyph_at_size("A", 50 * m, 200 * m, 12);
+        first.marked = 1;
+        let mut second = glyph_at_size("B", 57 * m, 200 * m, 12);
+        second.marked = 2;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        page.group();
+
+        let items = page.text_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "A");
+        assert_eq!(items[1].text, "B");
+    }
+
+    #[test]
     fn text_items_do_not_split_on_neutral_direction() {
         // The space between two RTL words is a neutral character whose own
         // direction is LTR; it must not start a new item.
@@ -2864,6 +2898,7 @@ mod tests {
             band_top: 8 * m,
             band_bottom: -2 * m,
             mcid: None,
+            marked: 0,
             origin: Point::new(100 * m, 200 * m),
             advance: Point::new(57 * m, 0),
             dir: TextDirection::Ltr,
@@ -3064,6 +3099,7 @@ mod gutter_split_tests {
                 text: GlyphText::id(test_intern_text(text)),
                 text_object: 1,
                 mcid: NO_MCID,
+                marked: 0,
                 font: test_intern_font("F1"),
                 font_size: 12 * m,
                 tfs: 12 * m,
