@@ -1941,34 +1941,52 @@ fn continues_chunk(
     anchor_ends_space: bool,
     synthetic_spaces: bool,
 ) -> bool {
+    const SCALE: f64 = 1_000_000.0;
+    // pdf.js compares advances in user-space points against factors of the
+    // text-state font size (evaluator.js:2538-2565).  Keep the same units and
+    // f64 arithmetic: at the 0.6 em boundary the product's rounding decides
+    // whether a gap is in flow or starts a new chunk, and that is observable
+    // (0.6 * 12 == 7.199999999999999, so a 7.2 pt gap flushes).
+    const TRACKING_SPACE_FACTOR: f64 = 0.102;
+    const NOT_A_SPACE_FACTOR: f64 = 0.03;
+    const NEGATIVE_SPACE_FACTOR: f64 = 0.2;
+    const SPACE_IN_FLOW_MAX_FACTOR: f64 = 0.6;
+    const VERTICAL_SHIFT_RATIO: f64 = 0.25;
+
     let anchor_style = table.style(anchor);
     let anchor_origin = table.origin(anchor);
     let anchor_pen = table.pen(anchor);
     let glyph_origin = table.origin(glyph);
-    let size_h = anchor_style.size_h().max(1_000.0);
-    let height = anchor_style.size_v().max(1_000.0);
+    let size_h = anchor_style.size_h().max(1_000.0) as f64 / SCALE;
+    let height = anchor_style.size_v().max(1_000.0) as f64 / SCALE;
     let advance_x = ((glyph_origin.x - (anchor_origin.x + anchor_pen.x)) as f64 * axis.0
         + (glyph_origin.y - (anchor_origin.y + anchor_pen.y)) as f64 * axis.1)
-        as Coord;
+        / SCALE;
     let advance_y = ((glyph_origin.x - anchor_origin.x) as f64 * (-axis.1)
-        + (glyph_origin.y - anchor_origin.y) as f64 * axis.0) as Coord;
+        + (glyph_origin.y - anchor_origin.y) as f64 * axis.0)
+        / SCALE;
     let backward = match dir {
-        TextDirection::Rtl => advance_x > (0.2 * size_h) as Coord,
-        _ => advance_x < (-0.2 * size_h) as Coord,
+        TextDirection::Rtl => advance_x > NEGATIVE_SPACE_FACTOR * size_h,
+        _ => advance_x < -NEGATIVE_SPACE_FACTOR * size_h,
     };
     if backward {
         return false;
     }
-    if advance_y.abs() > (0.25 * height) as Coord {
+    if advance_y.abs() > VERTICAL_SHIFT_RATIO * height {
         return false;
     }
-    if ws_before && advance_x <= (0.102 * size_h) as Coord {
+    // A pending whitespace glyph closer than NOT_A_SPACE_FACTOR is dropped
+    // (resetLastChars) and the next glyph stays in the same chunk.  Between
+    // that and the tracking-space window the whitespace keeps its own span,
+    // so the chunk flushes.
+    let pending_space = ws_before && advance_x > NOT_A_SPACE_FACTOR * size_h;
+    if pending_space && advance_x <= TRACKING_SPACE_FACTOR * size_h {
         return false;
     }
     let gap = advance_x;
     if synthetic_spaces
-        && gap > (0.102 * size_h) as Coord
-        && gap <= (0.6 * size_h) as Coord
+        && gap > TRACKING_SPACE_FACTOR * size_h
+        && gap <= SPACE_IN_FLOW_MAX_FACTOR * size_h
         && !glyph_starts_space
         && !anchor_ends_space
         && !trailing_space
@@ -1977,10 +1995,11 @@ fn continues_chunk(
     }
     if std::env::var_os("TORCULAR_DEBUG_RUN").is_some() {
         eprintln!(
-            "continue? axis={axis:?} gap={gap} adv_y={advance_y} size_h={size_h} height={height} synth={synthetic_spaces} ws_before={ws_before}"
+            "continue? g={glyph} anchor={anchor} axis={axis:?} gap={gap} adv_y={advance_y} size_h={size_h} height={height} synth={synthetic_spaces} ws_before={ws_before} gs={glyph_starts_space} ae={anchor_ends_space} ts={trailing_space} set={}",
+            *synthetic_space
         );
     }
-    gap <= (0.6 * size_h) as Coord
+    gap <= SPACE_IN_FLOW_MAX_FACTOR * size_h
 }
 
 /// Magnitude of a matrix column; `hypot(a, 0)` is exactly `|a|`.
@@ -2740,6 +2759,62 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "AB");
         assert_eq!(items[0].glyph_len, 2);
+    }
+
+    #[test]
+    fn item_gap_inside_the_space_in_flow_window_adds_a_space() {
+        // pdf.js SPACE_IN_FLOW window: a gap in (0.102 em, 0.6 em] joins the
+        // chunk with one space (evaluator.js:2523-2565, addFakeSpaces).
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![
+            glyph_at_size("A", 50 * m, 200 * m, 12),
+            glyph_at_size("B", 62 * m, 200 * m, 12),
+        ]);
+        page.group();
+
+        let items = page.text_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "A B");
+    }
+
+    #[test]
+    fn item_gap_beyond_the_space_in_flow_window_splits() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![
+            glyph_at_size("A", 50 * m, 200 * m, 12),
+            glyph_at_size("B", 65 * m, 200 * m, 12),
+        ]);
+        page.group();
+
+        let items = page.text_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "A");
+        assert_eq!(items[1].text, "B");
+    }
+
+    #[test]
+    fn item_gap_at_the_window_boundary_follows_pdfjs_float_math() {
+        // pdf.js multiplies the font size by 0.6 in f64: 0.6 * 12 is
+        // 7.199999999999999, so a 7.2 pt gap is already outside the window,
+        // while 0.6 * 10 is 6.0 and a 6.0 pt gap stays inside.
+        let m = MICRO_POINTS_PER_POINT;
+        let mut split = LayoutPage::new(1, PageBox::default());
+        split.set_glyphs(vec![
+            glyph_at_size("A", 50 * m, 200 * m, 12),
+            glyph_at_size("B", 64 * m + 200_000, 200 * m, 12),
+        ]);
+        split.group();
+        assert_eq!(split.text_items().len(), 2);
+
+        let mut joined = LayoutPage::new(1, PageBox::default());
+        joined.set_glyphs(vec![
+            glyph_at_size("A", 50 * m, 200 * m, 10),
+            glyph_at_size("B", 63 * m, 200 * m, 10),
+        ]);
+        joined.group();
+        assert_eq!(joined.text_items().len(), 1);
     }
 
     #[test]
