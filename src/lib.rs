@@ -1064,6 +1064,10 @@ impl LayoutPage {
     /// stay separate, and a two-column row is not merged into one line.
     pub fn text_item_lines(&self) -> Vec<TextItemLine> {
         use std::collections::BTreeMap;
+        let gap_factor: f64 = std::env::var("TORCULAR_ITEM_LINE_GAP")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1.5);
         let items = self.text_items();
         let mut buckets: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
@@ -1101,7 +1105,7 @@ impl LayoutPage {
                         project(left, ux, uy) + left.advance[0] * ux + left.advance[1] * uy;
                     let right_start = project(right, ux, uy);
                     let font = left.font_size.max(right.font_size).max(1.0);
-                    right_start - left_end > 1.5 * font
+                    right_start - left_end > gap_factor * font
                 };
                 if !split {
                     continue;
