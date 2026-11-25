@@ -1032,7 +1032,8 @@ impl LayoutPage {
 
     fn text_items_from_runs(&self, runs: &[TextRun]) -> Vec<TextItem> {
         const SCALE: f64 = 1_000_000.0;
-        runs.iter()
+        let mut items = runs
+            .iter()
             .filter_map(|run| {
                 let view = self.glyph(run.glyph_start as usize)?;
                 let [a, b, c, d] = view.style.trm;
@@ -1072,7 +1073,32 @@ impl LayoutPage {
                         .is_some_and(|glyph| glyph.flags.eol()),
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        // EOL is a comparison with the next painted item, not a raw operator
+        // at the time it happened: a superscript/return-to-baseline move must
+        // not end the line when the next item sits on the same baseline.
+        let mut eol = vec![false; items.len()];
+        for index in 0..items.len().saturating_sub(1) {
+            let current = &items[index];
+            let next = &items[index + 1];
+            let radians = current.angle_deg.to_radians();
+            let (ux, uy) = (radians.cos(), radians.sin());
+            let dx = next.origin[0] - current.origin[0];
+            let dy = next.origin[1] - current.origin[1];
+            let normal = (-dx * uy + dy * ux).abs();
+            let mut axis_delta = (next.angle_deg - current.angle_deg).rem_euclid(180.0);
+            if axis_delta > 90.0 {
+                axis_delta = 180.0 - axis_delta;
+            }
+            let font = current.font_size.max(next.font_size).max(1.0);
+            eol[index] = next.vertical != current.vertical
+                || axis_delta > 5.0
+                || normal > 0.5 * font;
+        }
+        for (item, eol) in items.iter_mut().zip(eol) {
+            item.eol = eol;
+        }
+        items
     }
 
     /// Group items into lines by writing axis and baseline, splitting on a
@@ -1080,16 +1106,24 @@ impl LayoutPage {
     /// run-only grouping: slanted text keeps its angle, mixed writing modes
     /// stay separate, and a two-column row is not merged into one line.
     pub fn text_item_lines(&self) -> Vec<TextItemLine> {
-        let items = self.text_items();
-        self.text_item_lines_from(&items)
-    }
-
-    fn text_item_lines_from(&self, items: &[TextItem]) -> Vec<TextItemLine> {
-        use std::collections::BTreeMap;
         let gap_factor: f64 = std::env::var("TORCULAR_ITEM_LINE_GAP")
             .ok()
             .and_then(|value| value.parse().ok())
-            .unwrap_or(1.5);
+            .unwrap_or(f64::INFINITY);
+        let items = self.text_items();
+        self.text_item_lines_from(&items, gap_factor)
+    }
+
+    /// Item lines with an explicit column-gap factor.  The production rule
+    /// uses EOL only (factor = infinity); this is for layout comparison and
+    /// tests that need a column fallback.
+    pub fn text_item_lines_with_gap(&self, gap_factor: f64) -> Vec<TextItemLine> {
+        let items = self.text_items();
+        self.text_item_lines_from(&items, gap_factor)
+    }
+
+    fn text_item_lines_from(&self, items: &[TextItem], gap_factor: f64) -> Vec<TextItemLine> {
+        use std::collections::BTreeMap;
         let mut buckets: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             let angle = if item.vertical {
@@ -2600,18 +2634,17 @@ mod tests {
             glyph_at_size("C", 300 * m, 200 * m, 12),
         ]);
         page.group();
-        let lines = page.text_item_lines();
+        let lines = page.text_item_lines_with_gap(1.5);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "A B");
         assert_eq!(lines[1].text, "C");
     }
 
     #[test]
-    fn eol_flag_splits_adjacent_items() {
+    fn eol_follows_the_next_item_baseline() {
         let m = MICRO_POINTS_PER_POINT;
-        let mut first = glyph_at_size("A", 50 * m, 200 * m, 12);
-        first.flags.set_eol(true);
-        let second = glyph_at_size("B", 62 * m, 200 * m, 12);
+        let first = glyph_at_size("A", 50 * m, 200 * m, 12);
+        let second = glyph_at_size("B", 50 * m, 220 * m, 12);
         let mut page = LayoutPage::new(1, PageBox::default());
         page.set_glyphs(vec![first, second]);
         page.group();

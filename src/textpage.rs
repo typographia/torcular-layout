@@ -102,7 +102,7 @@ impl LayoutPage {
             self.runs.clone()
         };
         let items = self.text_items_from_runs(&runs);
-        let item_lines = self.text_item_lines_from(&items);
+        let item_lines = self.text_item_lines_from(&items, f64::INFINITY);
         let mut lines = Vec::new();
         for line in item_lines {
             if line.items.is_empty() {
