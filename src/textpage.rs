@@ -7,8 +7,8 @@
 //! order directly from runs, without constructing [`crate::Block`]s.
 
 use crate::{
-    axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Rect,
-    TextDirection, TextRun,
+    axis_baseline, axis_orientation, build_runs, run_axis, run_bbox, Coord, LayoutPage, Point,
+    Rect, TextDirection, TextRun,
 };
 
 /// One extracted text line in pdfium's order.
@@ -76,6 +76,87 @@ impl LayoutPage {
             .filter_map(|line| finish_line(&runs, &table, line))
             .collect();
         join_hyphenated_lines(&mut lines);
+        TextPage { lines }
+    }
+
+    /// Build the text page from the item layer instead of pdfium's run
+    /// grouping.  EOL comes from text-positioning operators, so two columns
+    /// on one baseline are separate lines when the PDF ends the line; the
+    /// gap fallback is only for items without an EOL marker.
+    pub fn build_item_text_page(&self) -> TextPage {
+        if self.glyphs.is_empty() {
+            return TextPage::default();
+        }
+        let table = self.table();
+        let runs = if self.runs.is_empty() {
+            build_runs(&table, &self.fonts, false, true)
+        } else {
+            self.runs.clone()
+        };
+        let items = self.text_items_from_runs(&runs);
+        let item_lines = self.text_item_lines_from(&items);
+        let mut lines = Vec::new();
+        for line in item_lines {
+            if line.items.is_empty() {
+                continue;
+            }
+            let angle = line.angle_deg.to_radians();
+            let (ux, uy) = (angle.cos(), angle.sin());
+            let (nx, ny) = (-uy, ux);
+            let mut left = f64::INFINITY;
+            let mut bottom = f64::INFINITY;
+            let mut right = f64::NEG_INFINITY;
+            let mut top = f64::NEG_INFINITY;
+            let mut mcid = None;
+            let mut same_mcid = true;
+            for id in &line.items {
+                let item = &items[*id as usize];
+                let half = item.font_size.max(0.0) * 0.5;
+                for (x, y) in [
+                    (item.origin[0], item.origin[1]),
+                    (item.origin[0] + item.advance[0], item.origin[1] + item.advance[1]),
+                ] {
+                    for sign in [-1.0, 1.0] {
+                        let px = x + nx * half * sign;
+                        let py = y + ny * half * sign;
+                        left = left.min(px);
+                        right = right.max(px);
+                        bottom = bottom.min(py);
+                        top = top.max(py);
+                    }
+                }
+                match mcid {
+                    None => mcid = item.mcid,
+                    Some(previous) if Some(previous) != item.mcid => same_mcid = false,
+                    _ => {}
+                }
+            }
+            let first = &items[line.items[0] as usize];
+            let baseline = axis_baseline(
+                Point::new(
+                    (first.origin[0] * 1_000_000.0).round() as Coord,
+                    (first.origin[1] * 1_000_000.0).round() as Coord,
+                ),
+                (ux, uy),
+            );
+            let orientation = if line.vertical {
+                90
+            } else {
+                ((line.angle_deg / 90.0).round() as i32 * 90).rem_euclid(360)
+            };
+            lines.push(TextLine {
+                text: line.text,
+                bbox: Rect::new(
+                    (left * 1_000_000.0).round() as Coord,
+                    (bottom * 1_000_000.0).round() as Coord,
+                    (right * 1_000_000.0).round() as Coord,
+                    (top * 1_000_000.0).round() as Coord,
+                ),
+                baseline,
+                orientation,
+                mcid: same_mcid.then_some(mcid).flatten(),
+            });
+        }
         TextPage { lines }
     }
 

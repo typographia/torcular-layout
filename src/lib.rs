@@ -1027,9 +1027,12 @@ impl LayoutPage {
     /// preserves slant/shear.  Mixed writing modes are returned as separate
     /// items rather than being dropped by line grouping.
     pub fn text_items(&self) -> Vec<TextItem> {
+        self.text_items_from_runs(&self.runs)
+    }
+
+    fn text_items_from_runs(&self, runs: &[TextRun]) -> Vec<TextItem> {
         const SCALE: f64 = 1_000_000.0;
-        self.runs
-            .iter()
+        runs.iter()
             .filter_map(|run| {
                 let view = self.glyph(run.glyph_start as usize)?;
                 let [a, b, c, d] = view.style.trm;
@@ -1077,12 +1080,16 @@ impl LayoutPage {
     /// run-only grouping: slanted text keeps its angle, mixed writing modes
     /// stay separate, and a two-column row is not merged into one line.
     pub fn text_item_lines(&self) -> Vec<TextItemLine> {
+        let items = self.text_items();
+        self.text_item_lines_from(&items)
+    }
+
+    fn text_item_lines_from(&self, items: &[TextItem]) -> Vec<TextItemLine> {
         use std::collections::BTreeMap;
         let gap_factor: f64 = std::env::var("TORCULAR_ITEM_LINE_GAP")
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(1.5);
-        let items = self.text_items();
         let mut buckets: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
         for (index, item) in items.iter().enumerate() {
             let angle = if item.vertical {
