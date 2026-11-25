@@ -20,6 +20,14 @@ pub struct TextLine {
     pub orientation: i32,
     /// Shared marked-content id when every run on the line has the same one.
     pub mcid: Option<u32>,
+    /// Item-level fields, present when the page was built from `TextItem`
+    /// lines (`--order item`): full text matrix in micro-points, first item's
+    /// face, bidi direction and the EOL marker.
+    pub transform: Option<[Coord; 6]>,
+    pub font: Option<std::sync::Arc<str>>,
+    pub dir: Option<TextDirection>,
+    pub has_eol: bool,
+    pub font_size: Coord,
 }
 
 /// A page of extracted text lines.
@@ -155,6 +163,18 @@ impl LayoutPage {
                 baseline,
                 orientation,
                 mcid: same_mcid.then_some(mcid).flatten(),
+                transform: Some([
+                    (first.matrix[0] * 1_000_000.0).round() as Coord,
+                    (first.matrix[1] * 1_000_000.0).round() as Coord,
+                    (first.matrix[2] * 1_000_000.0).round() as Coord,
+                    (first.matrix[3] * 1_000_000.0).round() as Coord,
+                    (first.matrix[4] * 1_000_000.0).round() as Coord,
+                    (first.matrix[5] * 1_000_000.0).round() as Coord,
+                ]),
+                font: Some(first.font.clone().into()),
+                dir: Some(first.dir),
+                has_eol: items[*line.items.last().unwrap() as usize].eol,
+                font_size: (first.font_size * 1_000_000.0).round() as Coord,
             });
         }
         TextPage { lines }
@@ -390,6 +410,11 @@ impl LayoutPage {
                 baseline,
                 orientation,
                 mcid: if mcid_shared { mcid } else { None },
+                transform: None,
+                font: None,
+                dir: None,
+                has_eol: false,
+                font_size: 0,
             });
         }
         TextPage { lines }
@@ -1166,6 +1191,11 @@ fn finish_line(
         baseline: axis_baseline(first.origin, axis),
         orientation: line.orientation,
         mcid: if mcid_shared { first_mcid } else { None },
+        transform: None,
+        font: None,
+        dir: None,
+        has_eol: false,
+        font_size: 0,
     })
 }
 
