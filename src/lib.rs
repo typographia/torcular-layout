@@ -199,6 +199,11 @@ const FLAG_INVISIBLE: u8 = 1 << 3;
 const FLAG_ACTUAL_TEXT: u8 = 1 << 4;
 const FLAG_PAINT_DUPLICATE: u8 = 1 << 5;
 const FLAG_SYNTHETIC_SPACE_BEFORE: u8 = 1 << 6;
+/// The glyph is the last of a line: the next text-positioning operator
+/// advanced the line (T*, Td/TD with a vertical component, or a Tm that
+/// changes the baseline).  This is the rule-based EOL signal for the text
+/// layer; it does not depend on a font-size gap heuristic.
+const FLAG_EOL: u8 = 1 << 7;
 
 macro_rules! glyph_flag {
     ($get:ident, $set:ident, $bit:ident) => {
@@ -231,6 +236,7 @@ impl GlyphFlags {
         set_synthetic_space_before,
         FLAG_SYNTHETIC_SPACE_BEFORE
     );
+    glyph_flag!(eol, set_eol, FLAG_EOL);
 }
 
 #[derive(Serialize)]
@@ -241,6 +247,7 @@ struct GlyphFlagsSer {
     invisible: bool,
     actual_text: bool,
     paint_duplicate: bool,
+    eol: bool,
 }
 
 impl Serialize for GlyphFlags {
@@ -252,6 +259,7 @@ impl Serialize for GlyphFlags {
             invisible: self.invisible(),
             actual_text: self.actual_text(),
             paint_duplicate: self.paint_duplicate(),
+            eol: self.eol(),
         }
         .serialize(serializer)
     }
@@ -713,6 +721,8 @@ pub struct TextItem {
     pub mcid: Option<u32>,
     pub glyph_start: u32,
     pub glyph_len: u32,
+    /// The item ends a line (the next positioning operator advanced it).
+    pub eol: bool,
 }
 
 /// One item-level line: items sharing a writing axis and baseline.  Built
@@ -1053,6 +1063,10 @@ impl LayoutPage {
                     mcid: run.mcid,
                     glyph_start: run.glyph_start,
                     glyph_len: run.glyph_len,
+                    eol: self
+                        .glyphs
+                        .get((run.glyph_start + run.glyph_len).saturating_sub(1) as usize)
+                        .is_some_and(|glyph| glyph.flags.eol()),
                 })
             })
             .collect()
@@ -1105,7 +1119,7 @@ impl LayoutPage {
                         project(left, ux, uy) + left.advance[0] * ux + left.advance[1] * uy;
                     let right_start = project(right, ux, uy);
                     let font = left.font_size.max(right.font_size).max(1.0);
-                    right_start - left_end > gap_factor * font
+                    left.eol || right_start - left_end > gap_factor * font
                 };
                 if !split {
                     continue;
@@ -1628,6 +1642,7 @@ fn build_runs(
                     && run.dir == glyph.dir
                     && run.orientation == orientation
                     && run.mcid == style.mcid()
+                    && !(index > 0 && table.glyph(index - 1).flags.eol())
                     && (!pdfium || run.show_object == style.show_object) =>
             {
                 if is_zero_width_mark {
@@ -2582,6 +2597,21 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "A B");
         assert_eq!(lines[1].text, "C");
+    }
+
+    #[test]
+    fn eol_flag_splits_adjacent_items() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut first = glyph_at_size("A", 50 * m, 200 * m, 12);
+        first.flags.set_eol(true);
+        let second = glyph_at_size("B", 62 * m, 200 * m, 12);
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        page.group();
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "A");
+        assert_eq!(lines[1].text, "B");
     }
 
     #[test]
