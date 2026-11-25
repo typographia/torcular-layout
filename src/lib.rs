@@ -728,6 +728,11 @@ pub struct TextItemLine {
     pub angle_deg: f64,
     pub vertical: bool,
     pub rtl: bool,
+    /// UBA-style level per item (`items` order): 0 LTR, 1 RTL, 2 number or
+    /// LTR run inside an RTL paragraph.  Full reordering stays in the line
+    /// text path; this gives item consumers the level they need for bidi
+    /// selection and overlay direction.
+    pub levels: Vec<u8>,
 }
 
 /// A line of text sharing one baseline.
@@ -1132,6 +1137,21 @@ impl LayoutPage {
                     .count()
                     * 2
                     > slice.len();
+                let levels = slice
+                    .iter()
+                    .map(|id| {
+                        let text = &items[*id].text;
+                        if text.chars().any(flow::is_rtl) {
+                            1
+                        } else if text.chars().any(char::is_numeric) {
+                            2
+                        } else if rtl {
+                            2
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
                 lines.push(TextItemLine {
                     items: slice.iter().map(|id| *id as u32).collect(),
                     text,
@@ -1140,6 +1160,7 @@ impl LayoutPage {
                     angle_deg: angle,
                     vertical,
                     rtl,
+                    levels,
                 });
                 start = k;
             }
