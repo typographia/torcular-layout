@@ -1154,6 +1154,13 @@ impl LayoutPage {
         self.text_item_lines_from(&items, gap_factor)
     }
 
+    /// Item lines for an item slice the caller already materialised.  The
+    /// web selection layer builds item objects once and needs the line
+    /// membership without recomputing the text items.
+    pub fn text_item_lines_for(&self, items: &[TextItem]) -> Vec<TextItemLine> {
+        self.text_item_lines_from(items, f64::INFINITY)
+    }
+
     fn text_item_lines_from(&self, items: &[TextItem], gap_factor: f64) -> Vec<TextItemLine> {
         use std::collections::BTreeMap;
         let mut buckets: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
@@ -1176,10 +1183,24 @@ impl LayoutPage {
             let radians = angle.to_radians();
             let (ux, uy) = (radians.cos(), radians.sin());
             let vertical = items[ids[0]].vertical;
+            // The item array is in paint order.  A horizontal RTL line runs
+            // right-to-left, so project descending to recover logical order;
+            // LTR (and vertical top-to-bottom) runs ascending.
+            let rtl_count = ids
+                .iter()
+                .filter(|id| items[**id].dir == TextDirection::Rtl)
+                .count();
+            let base_rtl = rtl_count * 2 > ids.len();
+            let descending = base_rtl && !vertical;
             ids.sort_by(|a, b| {
-                project(&items[*a], ux, uy)
+                let order = project(&items[*a], ux, uy)
                     .partial_cmp(&project(&items[*b], ux, uy))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .unwrap_or(std::cmp::Ordering::Equal);
+                if descending {
+                    order.reverse()
+                } else {
+                    order
+                }
             });
             let mut start = 0;
             for k in 1..=ids.len() {
@@ -3002,6 +3023,26 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "A");
         assert_eq!(lines[1].text, "B");
+    }
+
+    #[test]
+    fn text_item_lines_order_rtl_items_right_to_left() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut right = glyph_at_size("ا", 112 * m, 200 * m, 12);
+        right.text_object = 1;
+        let mut left = glyph_at_size("ب", 100 * m, 200 * m, 12);
+        left.text_object = 2;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![right, left]);
+        page.group();
+
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].rtl, "line should be RTL");
+        assert_eq!(lines[0].text, "اب", "RTL items must be in logical order");
+        // The line origin is the logical start (right edge) and the advance
+        // runs leftward.
+        assert!(lines[0].advance[0] < 0.0, "advance={:?}", lines[0].advance);
     }
 
     #[test]
