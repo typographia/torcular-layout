@@ -1839,9 +1839,12 @@ fn build_runs(
                 }
             }
             if !compact_text || !run.compact {
-                if pdfium
-                    && glyph.flags.synthetic_space_before()
+                // A whitespace glyph the interpreter dropped still separated
+                // two words (pdf.js saveLastChar); the flag survives on the
+                // next glyph in both the pdfium and the item grouping.
+                if glyph.flags.synthetic_space_before()
                     && !run.text.ends_with(' ')
+                    && !glyph.starts_with_space()
                 {
                     run.text.push(' ');
                 }
