@@ -1324,6 +1324,17 @@ impl LayoutPage {
         }
     }
 
+    /// Text id of the empty string, created on first use.  An unmapped glyph
+    /// keeps its advance but contributes no character; sharing one empty
+    /// entry avoids interning a string per glyph.
+    pub fn empty_text_id(&mut self) -> TextId {
+        if let Some(index) = self.texts.iter().position(|text| text.is_empty()) {
+            return index as TextId;
+        }
+        self.texts.push(std::sync::Arc::from(""));
+        (self.texts.len() - 1) as TextId
+    }
+
     /// Intern a per-show style.
     pub fn intern_style(&mut self, style: GlyphStyle) -> u32 {
         if let Some(last) = self.styles.last() {
