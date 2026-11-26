@@ -3038,6 +3038,7 @@ mod tests {
 
         let lines = page.text_item_lines();
         assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].items.len(), 2, "two item spans must survive");
         assert!(lines[0].rtl, "line should be RTL");
         assert_eq!(lines[0].text, "اب", "RTL items must be in logical order");
         // The line origin is the logical start (right edge) and the advance
@@ -3057,8 +3058,8 @@ mod tests {
         page.group();
         let lines = page.text_item_lines();
         assert_eq!(lines.len(), 2);
-        assert!(lines.iter().any(|line| line.vertical));
-        assert!(lines.iter().any(|line| !line.vertical));
+        assert!(lines.iter().any(|line| line.vertical && line.text == "V"));
+        assert!(lines.iter().any(|line| !line.vertical && line.text == "A"));
     }
 
     #[test]
