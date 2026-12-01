@@ -979,6 +979,24 @@ impl LayoutPage {
         }
     }
 
+    /// The single MCID that marks a whole line, when unambiguous.
+    ///
+    /// A line can carry zero MCIDs (untagged source) or several (a producer
+    /// splitting one baseline into multiple tagged spans).  Only a line with
+    /// exactly one distinct MCID can be re-marked as a unit when its text is
+    /// replaced; a caller that cannot satisfy that condition must leave the
+    /// replacement untagged rather than invent a tag.
+    pub fn line_mcid(&self, line: &Line) -> Option<u32> {
+        if line.mcid_len == 0 {
+            return None;
+        }
+        let start = line.mcid_start as usize;
+        let end = start.checked_add(line.mcid_len as usize)?;
+        let mcids = self.mcids.get(start..end)?;
+        let first = *mcids.first()?;
+        mcids.iter().all(|mcid| *mcid == first).then_some(first)
+    }
+
     /// Borrow the page's glyph storage and lookup tables.
     pub fn table(&self) -> GlyphTable<'_> {
         GlyphTable {
@@ -2606,6 +2624,26 @@ fn horizontal_overlap(a: Rect, b: Rect) -> Coord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_mcid_is_only_set_for_one_distinct_id() {
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let line = |mcid_start, mcid_len| Line {
+            baseline: 0,
+            orientation: 0,
+            bbox: Rect::ZERO,
+            run_start: 0,
+            run_len: 1,
+            mcid_start,
+            mcid_len,
+            text: String::new(),
+        };
+        page.mcids = vec![7, 7, 9];
+        assert_eq!(page.line_mcid(&line(0, 0)), None, "untagged line");
+        assert_eq!(page.line_mcid(&line(0, 2)), Some(7), "one distinct id");
+        assert_eq!(page.line_mcid(&line(0, 3)), None, "two distinct ids");
+        assert_eq!(page.line_mcid(&line(2, 2)), None, "out-of-range slice");
+    }
 
     #[test]
     fn rect_dimensions_are_signed() {
