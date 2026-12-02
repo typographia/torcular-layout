@@ -170,7 +170,13 @@ impl Default for PageBox {
 
 pub mod doc_ir;
 
-pub use doc_ir::{apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, Association, CellBox, DocIr, FitResult, MockZhProvider, Paragraph, ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceRun, SourceStyleSpan, PageRules, grid_from_rules, grid_from_rules_and_text, protected_spans, TableGrid, TranslationProvider, SourceLine};
+pub use doc_ir::{
+    apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids,
+    grid_from_rules, grid_from_rules_and_text, protected_spans, Association, CellBox, DocIr,
+    FitResult, MockZhProvider, PageRules, Paragraph, ParagraphStatus, PerturbationProvider,
+    Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceLine,
+    SourceRun, SourceStyleSpan, TableGrid, TranslationProvider,
+};
 
 pub mod pdfjs_bidi;
 mod pdfjs_bidi_tables;
@@ -222,7 +228,11 @@ macro_rules! glyph_flag {
 
 impl GlyphFlags {
     glyph_flag!(synthetic_space, set_synthetic_space, FLAG_SYNTHETIC_SPACE);
-    glyph_flag!(synthetic_hyphen, set_synthetic_hyphen, FLAG_SYNTHETIC_HYPHEN);
+    glyph_flag!(
+        synthetic_hyphen,
+        set_synthetic_hyphen,
+        FLAG_SYNTHETIC_HYPHEN
+    );
     glyph_flag!(
         unicode_map_error,
         set_unicode_map_error,
@@ -895,10 +905,9 @@ impl Serialize for LayoutPage {
                 GlyphSer {
                     text: match glyph.text.as_char() {
                         Some(ch) => TextSer::Char(ch),
-                        None => TextSer::Str(checked_text(
-                            &self.texts,
-                            glyph.text.as_id().unwrap_or(0),
-                        )),
+                        None => {
+                            TextSer::Str(checked_text(&self.texts, glyph.text.as_id().unwrap_or(0)))
+                        }
                     },
                     gid: paint.gid,
                     text_object: style.text_object,
@@ -1103,10 +1112,7 @@ impl LayoutPage {
                     font: run.font.to_string(),
                     font_size: run.font_size as f64 / SCALE,
                     origin: [x, y],
-                    advance: [
-                        run.advance.x as f64 / SCALE,
-                        run.advance.y as f64 / SCALE,
-                    ],
+                    advance: [run.advance.x as f64 / SCALE, run.advance.y as f64 / SCALE],
                     matrix: [a, b, c, d, x, y],
                     angle_deg,
                     dir,
@@ -1237,37 +1243,57 @@ impl LayoutPage {
                     continue;
                 }
                 let slice = &ids[start..k];
+                // In an LTR line the paint order lists an embedded RTL run
+                // right-to-left, so reverse each contiguous RTL group to get
+                // the item order pdf.js reports for the logical line.
+                let mut order = slice.to_vec();
+                if !base_rtl {
+                    let mut position = 0;
+                    while position < order.len() {
+                        if items[order[position]].dir == TextDirection::Rtl {
+                            let mut end = position + 1;
+                            while end < order.len() && items[order[end]].dir == TextDirection::Rtl {
+                                end += 1;
+                            }
+                            order[position..end].reverse();
+                            position = end;
+                        } else {
+                            position += 1;
+                        }
+                    }
+                }
                 let mut text = String::new();
-                let mut advance_end = project(&items[slice[0]], ux, uy);
-                for (position, id) in slice.iter().enumerate() {
+                let mut advance_end = project(&items[order[0]], ux, uy);
+                for (position, id) in order.iter().enumerate() {
                     let item = &items[*id];
                     if position > 0 {
-                        let previous = &items[slice[position - 1]];
-                        let previous_end = project(previous, ux, uy)
-                            + previous.advance[0] * ux
-                            + previous.advance[1] * uy;
-                        let start = project(item, ux, uy);
+                        let previous = &items[order[position - 1]];
+                        let previous_start = project(previous, ux, uy);
+                        let previous_end = project(item, ux, uy);
+                        let previous_advance = previous.advance[0] * ux + previous.advance[1] * uy;
+                        let item_advance = item.advance[0] * ux + item.advance[1] * uy;
+                        let previous_right = previous_start.max(previous_start + previous_advance);
+                        let item_left = previous_end.min(previous_end + item_advance);
                         let font = item.font_size.max(1.0);
-                        if start - previous_end > 0.25 * font {
+                        if item_left - previous_right > 0.25 * font {
                             text.push(' ');
                         }
                     }
                     text.push_str(&item.text);
-                    advance_end = project(item, ux, uy)
-                        + item.advance[0] * ux
-                        + item.advance[1] * uy;
+                    advance_end =
+                        project(item, ux, uy) + item.advance[0] * ux + item.advance[1] * uy;
                 }
-                let first = &items[slice[0]];
-                let last = &items[*slice.last().unwrap()];
+                let first = &items[order[0]];
+                let last = &items[*order.last().unwrap()];
                 let end_x = last.origin[0] + last.advance[0];
                 let end_y = last.origin[1] + last.advance[1];
-                let rtl = slice
+                let rtl = order
                     .iter()
                     .filter(|id| items[**id].dir == TextDirection::Rtl)
                     .count()
                     * 2
-                    > slice.len();
-                let levels = slice
+                    > order.len();
+                let levels = order
                     .iter()
                     .map(|id| {
                         let text = &items[*id].text;
@@ -1283,7 +1309,7 @@ impl LayoutPage {
                     })
                     .collect();
                 lines.push(TextItemLine {
-                    items: slice.iter().map(|id| *id as u32).collect(),
+                    items: order.iter().map(|id| *id as u32).collect(),
                     text,
                     origin: first.origin,
                     advance: [end_x - first.origin[0], end_y - first.origin[1]],
@@ -1320,8 +1346,14 @@ impl LayoutPage {
 
     /// Number of Unicode scalars in a glyph's text.
     pub fn text_char_count(&self, text: GlyphText) -> usize {
-        text.as_char()
-            .map_or_else(|| checked_text(&self.texts, text.as_id().unwrap_or(0)).chars().count(), |_| 1)
+        text.as_char().map_or_else(
+            || {
+                checked_text(&self.texts, text.as_id().unwrap_or(0))
+                    .chars()
+                    .count()
+            },
+            |_| 1,
+        )
     }
 
     /// Resolve a style's interned font name.
@@ -1729,8 +1761,12 @@ pub fn text_flags_for_char(ch: char) -> u8 {
 }
 
 fn glyph_first_char(texts: &[std::sync::Arc<str>], text: GlyphText) -> char {
-    text.as_char()
-        .unwrap_or_else(|| checked_text(texts, text.as_id().unwrap_or(0)).chars().next().unwrap_or(' '))
+    text.as_char().unwrap_or_else(|| {
+        checked_text(texts, text.as_id().unwrap_or(0))
+            .chars()
+            .next()
+            .unwrap_or(' ')
+    })
 }
 
 /// A rule-based line break between two painted text positions.  This is the
@@ -1828,8 +1864,7 @@ fn build_runs(
                     let ws_before = if run.glyph_len >= 2 {
                         let last = run.glyph_at(run.glyph_count() - 1);
                         let second_last = last - 1;
-                        table.glyph(last).is_invisible()
-                            && !table.glyph(second_last).is_invisible()
+                        table.glyph(last).is_invisible() && !table.glyph(second_last).is_invisible()
                     } else {
                         false
                     };
@@ -2305,12 +2340,7 @@ fn build_lines(
                     let (size_h, height) = last
                         .glyphs()
                         .rev()
-                        .find_map(|index| {
-                            table
-                                .glyphs
-                                .get(index)
-                                .filter(|g| !g.is_invisible())
-                        })
+                        .find_map(|index| table.glyphs.get(index).filter(|g| !g.is_invisible()))
                         .map(|g| {
                             let style = &table.styles[g.style as usize];
                             (style.size_h().max(1_000.0), style.size_v().max(1_000.0))
@@ -2422,8 +2452,7 @@ fn build_lines(
         let line_runs = &mut all_runs[start..end];
         let axis = run_axis(line_runs.first().expect("line holds runs"));
         line_runs.sort_by(|a, b| {
-            run_visual_projection(a, axis, table)
-                .cmp(&run_visual_projection(b, axis, table))
+            run_visual_projection(a, axis, table).cmp(&run_visual_projection(b, axis, table))
         });
         let mcid_start = all_mcids.len();
         for id in line_runs.iter().filter_map(|run| run.mcid) {
@@ -2457,7 +2486,8 @@ fn invisible_char(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_whitespace();
     }
-    ch.is_whitespace() || matches!(ch, '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    ch.is_whitespace()
+        || matches!(ch, '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 fn walk_invisible(text: &str) -> bool {
@@ -2482,10 +2512,7 @@ fn starts_with_whitespace(text: &str) -> bool {
 fn ends_with_whitespace(text: &str) -> bool {
     match text.as_bytes().last() {
         Some(byte) if byte.is_ascii() => byte.is_ascii_whitespace(),
-        Some(_) => text
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace),
+        Some(_) => text.chars().next_back().is_some_and(char::is_whitespace),
         None => false,
     }
 }
@@ -2554,9 +2581,7 @@ fn mcids_disjoint(a: &[u32], b: &[u32]) -> bool {
 /// nothing for ordinary text; very large gaps are layout joins (column
 /// continuations), not missing spaces, and stay unspaced.
 fn join_runs_with_spaces(runs: &[TextRun], table: &GlyphTable<'_>) -> String {
-    let mut text = String::with_capacity(
-        runs.iter().map(|run| run.text.len() + 1).sum::<usize>(),
-    );
+    let mut text = String::with_capacity(runs.iter().map(|run| run.text.len() + 1).sum::<usize>());
     for (index, run) in runs.iter().enumerate() {
         if index > 0 {
             let previous = &runs[index - 1];
@@ -3085,6 +3110,29 @@ mod tests {
     }
 
     #[test]
+    fn text_item_lines_reverse_embedded_rtl_items() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut latin = glyph_at_size("A", 100 * m, 200 * m, 12);
+        latin.text_object = 0;
+        let mut beh = glyph_at_size("ب", 112 * m, 200 * m, 12);
+        beh.text_object = 1;
+        let mut alef = glyph_at_size("ا", 124 * m, 200 * m, 12);
+        alef.text_object = 2;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![latin, beh, alef]);
+        page.group();
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].rtl);
+        let logical: String = lines[0]
+            .text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert_eq!(logical, "Aاب", "logical order, not paint order");
+    }
+
+    #[test]
     fn text_item_lines_keep_mixed_modes_separate() {
         let m = MICRO_POINTS_PER_POINT;
         let mut vertical = glyph_at_size("V", 200 * m, 200 * m, 12);
@@ -3110,7 +3158,11 @@ mod tests {
         page.group();
         let lines = page.text_item_lines();
         assert_eq!(lines.len(), 1);
-        assert!((lines[0].angle_deg - 16.0).abs() <= 1.0, "angle={}", lines[0].angle_deg);
+        assert!(
+            (lines[0].angle_deg - 16.0).abs() <= 1.0,
+            "angle={}",
+            lines[0].angle_deg
+        );
     }
 
     #[test]
@@ -3361,7 +3413,7 @@ mod gutter_split_tests {
         let m = MICRO_POINTS_PER_POINT;
         let local_glyph = |text: &str, x: i64, y: i64| -> Glyph {
             Glyph {
-            fill_rgb: [0, 0, 0],
+                fill_rgb: [0, 0, 0],
                 text: GlyphText::id(test_intern_text(text)),
                 text_object: 1,
                 mcid: NO_MCID,
@@ -3422,4 +3474,3 @@ mod gutter_split_tests {
         );
     }
 }
-

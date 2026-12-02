@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Coord, LayoutPage, MICRO_POINTS_PER_POINT, Rect};
+use crate::{Coord, LayoutPage, Rect, MICRO_POINTS_PER_POINT};
 
 /// Semantic role of a paragraph, consumed by the typesetter and the
 /// translation policy (what to translate, what to skip).
@@ -89,7 +89,9 @@ pub enum Seg {
 
 impl SegText {
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { segments: vec![Seg::Text(text.into())] }
+        Self {
+            segments: vec![Seg::Text(text.into())],
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -106,10 +108,7 @@ impl SegText {
     /// translation provider never sees it; ordinary lines go through the
     /// citation carving.  This is the font-regex half of the dev plan's
     /// "公式区组归" — the S2b head boxes refine it later.
-    pub fn from_source_lines(
-        lines: &[SourceLineSeed<'_>],
-        next_placeholder_id: &mut u32,
-    ) -> Self {
+    pub fn from_source_lines(lines: &[SourceLineSeed<'_>], next_placeholder_id: &mut u32) -> Self {
         let mut segments: Vec<Seg> = Vec::new();
         for line in lines {
             if is_formula_line(line.text, line.font) {
@@ -468,9 +467,24 @@ fn styled_runs(runs: &[FlatRun], size_m: Coord) -> Option<(String, Vec<SourceSty
 fn is_math_font(font: &str) -> bool {
     let font = font.to_ascii_lowercase();
     [
-        "cmmi", "cmsy", "cmex", "cmr?no", "math", "mtmi", "mtsy", "mtex",
-        "mjx", "stix", "xits", "msam", "msbm", "euler", "asana",
-        "latinmodern", "texgyre", "mathematica",
+        "cmmi",
+        "cmsy",
+        "cmex",
+        "cmr?no",
+        "math",
+        "mtmi",
+        "mtsy",
+        "mtex",
+        "mjx",
+        "stix",
+        "xits",
+        "msam",
+        "msbm",
+        "euler",
+        "asana",
+        "latinmodern",
+        "texgyre",
+        "mathematica",
     ]
     .iter()
     .any(|fragment| font.contains(fragment))
@@ -523,9 +537,12 @@ fn is_formula_line(text: &str, font: &str) -> bool {
         return true;
     }
     let density = formula_density(text);
-    let structural = text
-        .chars()
-        .any(|ch| matches!(ch, '=' | '≤' | '≥' | '∑' | '∏' | '∫' | '√' | '→' | '≈' | '≡'));
+    let structural = text.chars().any(|ch| {
+        matches!(
+            ch,
+            '=' | '≤' | '≥' | '∑' | '∏' | '∫' | '√' | '→' | '≈' | '≡'
+        )
+    });
     density >= 0.5 && structural
 }
 
@@ -536,7 +553,10 @@ fn citation_span(text: &str, open: usize) -> Option<(usize, usize)> {
         return None;
     }
     let mut at = inner;
-    while at < bytes.len() && (bytes[at].is_ascii_digit() || matches!(bytes[at], b',' | b'-' | b' ')) && at - inner <= 16 {
+    while at < bytes.len()
+        && (bytes[at].is_ascii_digit() || matches!(bytes[at], b',' | b'-' | b' '))
+        && at - inner <= 16
+    {
         at += 1;
     }
     if at == inner || at >= bytes.len() || bytes[at] != b']' {
@@ -569,10 +589,12 @@ fn merge_column_groups<'a>(
         .max()
         .unwrap_or(0);
     let terminator = |text: &str| {
-        text.trim_end()
-            .chars()
-            .last()
-            .is_some_and(|last| matches!(last, '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；' | '”' | '’'))
+        text.trim_end().chars().last().is_some_and(|last| {
+            matches!(
+                last,
+                '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；' | '”' | '’'
+            )
+        })
     };
     let mut merged: Vec<Vec<&FlatLine<'_>>> = Vec::with_capacity(groups.len());
     let mut group_index = 0usize;
@@ -615,7 +637,6 @@ fn merge_column_groups<'a>(
     merged
 }
 
-
 fn starts_cjk(first: char) -> bool {
     matches!(first as u32,
         0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
@@ -624,7 +645,14 @@ fn starts_cjk(first: char) -> bool {
 
 /// Role guess for v1: large single short lines are headings, page-edge
 /// single lines are headers/footers, everything else is body text.
-fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt: f64, body_mode: f64, char_count: usize) -> SemClass {
+fn guess_class(
+    block_bbox: &Rect,
+    page_height: Coord,
+    line_count: usize,
+    size_pt: f64,
+    body_mode: f64,
+    char_count: usize,
+) -> SemClass {
     let height = page_height.max(1);
     let top_band = block_bbox.top >= height - height / 8;
     let bottom_band = block_bbox.bottom <= height / 8;
@@ -644,9 +672,7 @@ fn guess_class(block_bbox: &Rect, page_height: Coord, line_count: usize, size_pt
         // Heading: larger than body (≥1.15× instead of 1.3×), OR the
         // dominant font carries a bold/heavy face name (LaTeX Medi,
         // Helvetica-Bold, etc.) — both are strong heading signals.
-        if body_mode > 0.0
-            && (size_pt >= body_mode * 1.15 || size_pt >= body_mode * 1.3)
-        {
+        if body_mode > 0.0 && (size_pt >= body_mode * 1.15 || size_pt >= body_mode * 1.3) {
             return SemClass::Heading;
         }
     }
@@ -900,8 +926,10 @@ fn detect_columns(boxes: &[crate::Rect], span: crate::Rect) -> Vec<(crate::Coord
         if line_width * 5 >= width * 3 {
             continue;
         }
-        let first = (((bbox.left - span.left) * buckets as i64) / width).clamp(0, buckets as i64 - 1) as usize;
-        let last = (((bbox.right - span.left) * buckets as i64) / width).clamp(0, buckets as i64 - 1) as usize;
+        let first = (((bbox.left - span.left) * buckets as i64) / width)
+            .clamp(0, buckets as i64 - 1) as usize;
+        let last = (((bbox.right - span.left) * buckets as i64) / width)
+            .clamp(0, buckets as i64 - 1) as usize;
         for bucket in covered.iter_mut().take(last + 1).skip(first) {
             *bucket += 1;
         }
@@ -934,7 +962,11 @@ fn detect_columns(boxes: &[crate::Rect], span: crate::Rect) -> Vec<(crate::Coord
     columns
 }
 
-fn column_of(center: crate::Coord, columns: &[(crate::Coord, crate::Coord)], width: crate::Coord) -> usize {
+fn column_of(
+    center: crate::Coord,
+    columns: &[(crate::Coord, crate::Coord)],
+    width: crate::Coord,
+) -> usize {
     for (index, (left, right)) in columns.iter().enumerate() {
         if center >= *left && center <= *right {
             return index;
@@ -1008,10 +1040,7 @@ pub fn build_paragraphs_full(
             let runs = page.line_runs(line);
             let size = runs.first().map(|run| run.font_size).unwrap_or(0);
             let vertical = runs.first().is_some_and(|run| run.vertical);
-            let line_fill = runs
-                .first()
-                .map(|run| run.fill_rgb)
-                .unwrap_or([0, 0, 0]);
+            let line_fill = runs.first().map(|run| run.fill_rgb).unwrap_or([0, 0, 0]);
             lines.push(FlatLine {
                 bbox: line.bbox,
                 baseline: line.baseline,
@@ -1085,8 +1114,20 @@ pub fn build_paragraphs_full(
     // means full-width/unassigned).
     let span_left = lines.iter().map(|line| line.bbox.left).min().unwrap_or(0);
     let span_right = lines.iter().map(|line| line.bbox.right).max().unwrap_or(0);
-    let horizontal: Vec<crate::Rect> = lines.iter().filter(|line| !line.vertical).map(|line| line.bbox).collect();
-    let columns = detect_columns(&horizontal, crate::Rect { left: span_left, right: span_right, bottom: 0, top: 0 });
+    let horizontal: Vec<crate::Rect> = lines
+        .iter()
+        .filter(|line| !line.vertical)
+        .map(|line| line.bbox)
+        .collect();
+    let columns = detect_columns(
+        &horizontal,
+        crate::Rect {
+            left: span_left,
+            right: span_right,
+            bottom: 0,
+            top: 0,
+        },
+    );
     let span_width = (span_right - span_left).max(1);
     let assigned: Vec<(usize, &FlatLine<'_>)> = lines
         .iter()
@@ -1160,7 +1201,6 @@ pub fn build_paragraphs_full(
         groups = merge_column_groups(groups, &group_columns, &columns);
     }
 
-
     let mut styles: Vec<SegStyle> = Vec::new();
     let mut paragraphs = Vec::new();
     let mut paragraph_lines: Vec<Vec<SourceLine>> = Vec::new();
@@ -1174,13 +1214,20 @@ pub fn build_paragraphs_full(
         let region_bottom = group.iter().map(|line| line.bbox.bottom).min().unwrap_or(0);
         let region_right = group.iter().map(|line| line.bbox.right).max().unwrap_or(0);
         let region_top = group.iter().map(|line| line.bbox.top).max().unwrap_or(0);
-        let region = crate::Rect { left: region_left, bottom: region_bottom, right: region_right, top: region_top };
+        let region = crate::Rect {
+            left: region_left,
+            bottom: region_bottom,
+            right: region_right,
+            top: region_top,
+        };
         // Modal (font, size) within the group — reconstructed from the runs
         // that overlap the member lines through the block walk.
         let mut group_counts: std::collections::BTreeMap<(String, i64), usize> = Default::default();
         for block in &page.blocks {
             for line in &block.lines {
-                if !group.iter().any(|member| member.text == line.text.as_str() && member.baseline == line.baseline) {
+                if !group.iter().any(|member| {
+                    member.text == line.text.as_str() && member.baseline == line.baseline
+                }) {
                     continue;
                 }
                 for run in page.line_runs(line) {
@@ -1196,10 +1243,15 @@ pub fn build_paragraphs_full(
             .max_by_key(|(_, count)| *count)
             .map(|((font, quarter), _)| (font.clone(), *quarter as f64 / 4.0));
         let (font, size_pt) = modal.unwrap_or_else(|| ("unknown".into(), 10.0));
-        let style_id = match styles.iter().position(|style| style.font == font && (style.size_pt * 4.0).round() == (size_pt * 4.0).round()) {
+        let style_id = match styles.iter().position(|style| {
+            style.font == font && (style.size_pt * 4.0).round() == (size_pt * 4.0).round()
+        }) {
             Some(id) => id,
             None => {
-                styles.push(SegStyle { font: font.clone(), size_pt });
+                styles.push(SegStyle {
+                    font: font.clone(),
+                    size_pt,
+                });
                 styles.len() - 1
             }
         };
@@ -1210,9 +1262,8 @@ pub fn build_paragraphs_full(
         // each source line at its own anchor.
         let row_like_count = group.iter().filter(|line| line.row_like).count();
         let has_vertical_line = group.iter().any(|line| line.vertical);
-        let line_anchored = line_count >= 3
-            && row_like_count * 5 >= line_count * 3
-            && !has_vertical_line;
+        let line_anchored =
+            line_count >= 3 && row_like_count * 5 >= line_count * 3 && !has_vertical_line;
         let class = guess_class(
             &region,
             (page_height_pt * MICRO_POINTS_PER_POINT as f64) as Coord,
@@ -1282,8 +1333,7 @@ pub fn build_paragraphs_full(
                                     text: text.clone(),
                                     x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
                                     y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
-                                    advance_pt: *advance as f64
-                                        / MICRO_POINTS_PER_POINT as f64,
+                                    advance_pt: *advance as f64 / MICRO_POINTS_PER_POINT as f64,
                                 })
                                 .collect(),
                             fill_rgb: run.fill_rgb,
@@ -1322,10 +1372,8 @@ pub fn build_paragraphs_full(
                                 text.chars().filter(|ch| !ch.is_whitespace())
                             })
                             .collect();
-                        let expected: String = span_text
-                            .chars()
-                            .filter(|ch| !ch.is_whitespace())
-                            .collect();
+                        let expected: String =
+                            span_text.chars().filter(|ch| !ch.is_whitespace()).collect();
                         let mut words: Vec<SourceWord> = Vec::new();
                         if !span_text.is_empty() && stripped == expected {
                             let mut tokens: Vec<(usize, usize)> = Vec::new();
@@ -1347,10 +1395,7 @@ pub fn build_paragraphs_full(
                                 let mut mixed = false;
                                 while glyph_index < glyphs.len() {
                                     let ((text, x, y, advance), run) = glyphs[glyph_index];
-                                    let len = text
-                                        .chars()
-                                        .filter(|ch| !ch.is_whitespace())
-                                        .count();
+                                    let len = text.chars().filter(|ch| !ch.is_whitespace()).count();
                                     if len == 0 {
                                         glyph_index += 1;
                                         continue;
@@ -1392,8 +1437,7 @@ pub fn build_paragraphs_full(
                                         first_run = Some(run);
                                     }
                                     if let Some(y0) = first_y {
-                                        if (*y - y0).abs() as f64
-                                            / MICRO_POINTS_PER_POINT as f64
+                                        if (*y - y0).abs() as f64 / MICRO_POINTS_PER_POINT as f64
                                             >= 0.5
                                         {
                                             mixed = true;
@@ -1403,8 +1447,7 @@ pub fn build_paragraphs_full(
                                         text: text.clone(),
                                         x_pt: *x as f64 / MICRO_POINTS_PER_POINT as f64,
                                         y_pt: *y as f64 / MICRO_POINTS_PER_POINT as f64,
-                                        advance_pt: *advance as f64
-                                            / MICRO_POINTS_PER_POINT as f64,
+                                        advance_pt: *advance as f64 / MICRO_POINTS_PER_POINT as f64,
                                     });
                                     last_end = *x + *advance;
                                     consumed = glyph_end;
@@ -1541,10 +1584,7 @@ pub fn protected_spans(text: &str) -> Vec<(u32, u32)> {
         }
         let lower = leading.to_ascii_lowercase();
         let bare_doi = if let Some(rest) = lower.strip_prefix("10.") {
-            let digits: usize = rest
-                .chars()
-                .take_while(|ch| ch.is_ascii_digit())
-                .count();
+            let digits: usize = rest.chars().take_while(|ch| ch.is_ascii_digit()).count();
             digits >= 4 && leading.contains('/')
         } else {
             false
@@ -1865,7 +1905,9 @@ pub fn grid_from_rules_and_text(
         if support >= support_floor.max(2)
             && center > left + 3 * PT
             && center < right - 3 * PT
-            && separators.last().is_none_or(|last| center - *last >= 3 * PT)
+            && separators
+                .last()
+                .is_none_or(|last| center - *last >= 3 * PT)
         {
             separators.push(center);
         }
@@ -1950,7 +1992,11 @@ pub fn apply_cell_grids(
     if grids.is_empty() {
         return (paragraphs, source_lines);
     }
-    let mut next_id = paragraphs.iter().map(|paragraph| paragraph.id).max().map_or(0, |id| id + 1);
+    let mut next_id = paragraphs
+        .iter()
+        .map(|paragraph| paragraph.id)
+        .max()
+        .map_or(0, |id| id + 1);
     let mut out_paragraphs: Vec<Paragraph> = Vec::with_capacity(paragraphs.len());
     let mut out_lines: Vec<Vec<SourceLine>> = Vec::with_capacity(source_lines.len());
     for (paragraph, lines) in paragraphs.into_iter().zip(source_lines) {
@@ -1991,7 +2037,10 @@ pub fn apply_cell_grids(
                     .cells
                     .iter()
                     .enumerate()
-                    .filter(|(_, cell)| cell.contains_y(baseline) || (baseline >= cell.bottom - 1_000 && baseline <= cell.top + 1_000))
+                    .filter(|(_, cell)| {
+                        cell.contains_y(baseline)
+                            || (baseline >= cell.bottom - 1_000 && baseline <= cell.top + 1_000)
+                    })
                     .map(|(index, _)| index)
                     .collect();
                 let target = row
@@ -2025,7 +2074,12 @@ pub fn apply_cell_grids(
             eprintln!(
                 "cells: paragraph {:?} region {:?} lines {} runs {} unassigned {} occupied {}",
                 paragraph.id,
-                (paragraph.region.left, paragraph.region.bottom, paragraph.region.right, paragraph.region.top),
+                (
+                    paragraph.region.left,
+                    paragraph.region.bottom,
+                    paragraph.region.right,
+                    paragraph.region.top
+                ),
                 lines.len(),
                 total_runs,
                 unassigned_runs.len(),
@@ -2071,9 +2125,7 @@ pub fn apply_cell_grids(
         // Reading order: row-major by cell top, then left.
         cell_indexes.sort_by(|a, b| {
             let (a, b) = (&grid.cells[*a], &grid.cells[*b]);
-            b.top
-                .cmp(&a.top)
-                .then_with(|| a.left.cmp(&b.left))
+            b.top.cmp(&a.top).then_with(|| a.left.cmp(&b.left))
         });
         let mut replaced = false;
         for index in cell_indexes {
@@ -2147,12 +2199,8 @@ pub fn apply_cell_grids(
                     span_text: String::new(),
                     style_spans: Vec::new(),
                     words: Vec::new(),
-                    orientation_deg: source_line
-                        .map(|line| line.orientation_deg)
-                        .unwrap_or(0),
-                    italic_angle_deg: source_line
-                        .map(|line| line.italic_angle_deg)
-                        .unwrap_or(0.0),
+                    orientation_deg: source_line.map(|line| line.orientation_deg).unwrap_or(0),
+                    italic_angle_deg: source_line.map(|line| line.italic_angle_deg).unwrap_or(0.0),
                     size_pt: run_size,
                 });
             }
@@ -2239,17 +2287,14 @@ pub fn apply_cell_grids(
                 let mut segments: Vec<SourceSeg> = Vec::new();
                 for run in &row {
                     match segments.last_mut() {
-                        Some(segment)
-                            if run.x_pt - (segment.x_pt + segment.width_pt) < two_em =>
-                        {
+                        Some(segment) if run.x_pt - (segment.x_pt + segment.width_pt) < two_em => {
                             if run.x_pt - (segment.x_pt + segment.width_pt) >= space_em
                                 && !segment.text.ends_with(' ')
                             {
                                 segment.text.push(' ');
                             }
                             segment.text.push_str(&run.text);
-                            segment.width_pt =
-                                run.x_pt + run.advance_pt - segment.x_pt;
+                            segment.width_pt = run.x_pt + run.advance_pt - segment.x_pt;
                         }
                         _ => segments.push(SourceSeg {
                             text: run.text.clone(),
@@ -2267,10 +2312,7 @@ pub fn apply_cell_grids(
                 }
                 if text.is_empty() {
                     for run in &row {
-                        if !text.is_empty()
-                            && !text.ends_with(' ')
-                            && !run.text.starts_with(' ')
-                        {
+                        if !text.is_empty() && !text.ends_with(' ') && !run.text.starts_with(' ') {
                             text.push(' ');
                         }
                         text.push_str(run.text.trim_end());
@@ -2309,12 +2351,8 @@ pub fn apply_cell_grids(
                     span_text: String::new(),
                     style_spans: Vec::new(),
                     words: Vec::new(),
-                    orientation_deg: source_line
-                        .map(|line| line.orientation_deg)
-                        .unwrap_or(0),
-                    italic_angle_deg: source_line
-                        .map(|line| line.italic_angle_deg)
-                        .unwrap_or(0.0),
+                    orientation_deg: source_line.map(|line| line.orientation_deg).unwrap_or(0),
+                    italic_angle_deg: source_line.map(|line| line.italic_angle_deg).unwrap_or(0.0),
                     size_pt: run_size,
                 });
             }
@@ -2391,32 +2429,40 @@ pub fn build_paragraphs(page: &LayoutPage, page_height_pt: f64) -> Vec<Paragraph
 impl DocIr {
     /// Builds the IR from laid-out pages.  `page_height_pt` is the crop-box
     /// height of each page in points, in the same order.
-    pub fn from_layout_pages<'a>(pages: impl IntoIterator<Item = &'a LayoutPage>, heights_pt: &[f64]) -> Self {
+    pub fn from_layout_pages<'a>(
+        pages: impl IntoIterator<Item = &'a LayoutPage>,
+        heights_pt: &[f64],
+    ) -> Self {
         let mut styles: Vec<SegStyle> = Vec::new();
         let mut out = Vec::new();
         for page in pages {
             let mut styles_for_page: Vec<SegStyle> = Vec::new();
-            let height = heights_pt
-                .get(page.page as usize)
-                .copied()
-                .unwrap_or(792.0);
+            let height = heights_pt.get(page.page as usize).copied().unwrap_or(792.0);
             let (mut paragraphs, page_styles, _page_lines) = build_paragraphs_full(page, height);
             styles_for_page = page_styles;
             for paragraph in &mut paragraphs {
                 // Re-key the paragraph to the document-wide style pool.
                 let (font, size) = {
-                    let style = styles_for_page
-                        .get(paragraph.style_id)
-                        .cloned()
-                        .unwrap_or(SegStyle { font: "unknown".into(), size_pt: paragraph.size_pt });
+                    let style =
+                        styles_for_page
+                            .get(paragraph.style_id)
+                            .cloned()
+                            .unwrap_or(SegStyle {
+                                font: "unknown".into(),
+                                size_pt: paragraph.size_pt,
+                            });
                     (style.font, style.size_pt)
                 };
                 paragraph.style_id = match styles.iter().position(|existing| {
-                    existing.font == font && (existing.size_pt * 4.0).round() == (size * 4.0).round()
+                    existing.font == font
+                        && (existing.size_pt * 4.0).round() == (size * 4.0).round()
                 }) {
                     Some(id) => id,
                     None => {
-                        styles.push(SegStyle { font, size_pt: size });
+                        styles.push(SegStyle {
+                            font,
+                            size_pt: size,
+                        });
                         styles.len() - 1
                     }
                 };
@@ -2482,7 +2528,9 @@ impl DocIr {
                     }
                 }
                 if any_translation {
-                    paragraph.translation = Some(SegText { segments: translated_segments });
+                    paragraph.translation = Some(SegText {
+                        segments: translated_segments,
+                    });
                     paragraph.status = ParagraphStatus::Translated;
                 } else {
                     paragraph.status = ParagraphStatus::Untranslated;
@@ -2585,53 +2633,166 @@ impl Default for MockZhProvider {
 
 /// Common English → 中文 (layout-density representative; NOT a real MT).
 const MOCK_ZH_DICT: &[(&str, &str)] = &[
-    ("the", "该"), ("a", "一个"), ("an", "一个"), ("and", "和"), ("or", "或"),
-    ("of", "的"), ("in", "在"), ("on", "在"), ("to", "到"), ("for", "为"),
-    ("with", "带有"), ("by", "通过"), ("at", "于"), ("from", "来自"),
-    ("is", "是"), ("are", "是"), ("was", "曾是"), ("were", "曾是"),
-    ("be", "成为"), ("been", "已被"), ("being", "正被"),
-    ("this", "这"), ("that", "那"), ("these", "这些"), ("those", "那些"),
-    ("we", "我们"), ("our", "我们的"), ("us", "我们"), ("you", "你们"),
-    ("they", "他们"), ("their", "他们的"), ("them", "他们"),
-    ("it", "它"), ("its", "它的"), ("he", "他"), ("she", "她"),
-    ("can", "能够"), ("could", "可以"), ("may", "可能"), ("might", "或许"),
-    ("will", "将"), ("would", "将会"), ("shall", "须"), ("should", "应"),
-    ("must", "必须"), ("not", "不"), ("no", "无"), ("yes", "是"),
-    ("all", "全部"), ("any", "任何"), ("some", "某些"), ("each", "每"),
-    ("more", "更多"), ("most", "最"), ("less", "更少"), ("few", "少"),
-    ("new", "新"), ("old", "旧"), ("first", "第一"), ("last", "最后"),
-    ("next", "下一个"), ("other", "其他"), ("same", "相同"),
-    ("use", "使用"), ("used", "已用"), ("using", "使用中"),
-    ("model", "模型"), ("models", "模型"), ("data", "数据"),
-    ("method", "方法"), ("methods", "方法"), ("result", "结果"),
-    ("results", "结果"), ("study", "研究"), ("paper", "本文"),
-    ("work", "工作"), ("approach", "方法"), ("problem", "问题"),
-    ("task", "任务"), ("system", "系统"), ("language", "语言"),
-    ("text", "文本"), ("image", "图像"), ("table", "表格"),
-    ("figure", "图"), ("section", "节"), ("chapter", "章"),
-    ("page", "页"), ("example", "例"), ("case", "情形"),
-    ("time", "时间"), ("year", "年"), ("years", "年"),
-    ("number", "数"), ("value", "值"), ("values", "值"),
-    ("high", "高"), ("low", "低"), ("large", "大"), ("small", "小"),
-    ("good", "好"), ("best", "最佳"), ("better", "更好"),
-    ("based", "基于"), ("such", "此类"), ("than", "比"),
-    ("also", "也"), ("but", "但"), ("however", "然而"),
-    ("therefore", "因此"), ("thus", "由此"), ("when", "当"),
-    ("where", "其中"), ("which", "其"), ("who", "谁"), ("what", "什么"),
-    ("how", "如何"), ("why", "为何"), ("because", "因为"),
-    ("between", "之间"), ("during", "期间"), ("after", "之后"),
-    ("before", "之前"), ("over", "超过"), ("under", "低于"),
-    ("into", "进入"), ("onto", "到"), ("about", "关于"),
-    ("propose", "提出"), ("proposed", "提出了"), ("show", "表明"),
-    ("shows", "表明"), ("shown", "已表明"), ("provide", "提供"),
-    ("gives", "给出"), ("given", "给定"), ("find", "发现"),
-    ("found", "发现"), ("make", "使得"), ("makes", "使得"),
-    ("made", "作出了"), ("include", "包括"), ("includes", "包括"),
-    ("including", "包括"), ("following", "如下"), ("above", "上述"),
-    ("below", "下面"), ("both", "两者"), ("only", "仅"), ("very", "很"),
-    ("as", "如同"), ("so", "因此"), ("if", "若"), ("then", "则"),
-    ("one", "一"), ("two", "二"), ("three", "三"),
-    ("text.", "文本。"), ("model.", "模型。"), ("results.", "结果。"),
+    ("the", "该"),
+    ("a", "一个"),
+    ("an", "一个"),
+    ("and", "和"),
+    ("or", "或"),
+    ("of", "的"),
+    ("in", "在"),
+    ("on", "在"),
+    ("to", "到"),
+    ("for", "为"),
+    ("with", "带有"),
+    ("by", "通过"),
+    ("at", "于"),
+    ("from", "来自"),
+    ("is", "是"),
+    ("are", "是"),
+    ("was", "曾是"),
+    ("were", "曾是"),
+    ("be", "成为"),
+    ("been", "已被"),
+    ("being", "正被"),
+    ("this", "这"),
+    ("that", "那"),
+    ("these", "这些"),
+    ("those", "那些"),
+    ("we", "我们"),
+    ("our", "我们的"),
+    ("us", "我们"),
+    ("you", "你们"),
+    ("they", "他们"),
+    ("their", "他们的"),
+    ("them", "他们"),
+    ("it", "它"),
+    ("its", "它的"),
+    ("he", "他"),
+    ("she", "她"),
+    ("can", "能够"),
+    ("could", "可以"),
+    ("may", "可能"),
+    ("might", "或许"),
+    ("will", "将"),
+    ("would", "将会"),
+    ("shall", "须"),
+    ("should", "应"),
+    ("must", "必须"),
+    ("not", "不"),
+    ("no", "无"),
+    ("yes", "是"),
+    ("all", "全部"),
+    ("any", "任何"),
+    ("some", "某些"),
+    ("each", "每"),
+    ("more", "更多"),
+    ("most", "最"),
+    ("less", "更少"),
+    ("few", "少"),
+    ("new", "新"),
+    ("old", "旧"),
+    ("first", "第一"),
+    ("last", "最后"),
+    ("next", "下一个"),
+    ("other", "其他"),
+    ("same", "相同"),
+    ("use", "使用"),
+    ("used", "已用"),
+    ("using", "使用中"),
+    ("model", "模型"),
+    ("models", "模型"),
+    ("data", "数据"),
+    ("method", "方法"),
+    ("methods", "方法"),
+    ("result", "结果"),
+    ("results", "结果"),
+    ("study", "研究"),
+    ("paper", "本文"),
+    ("work", "工作"),
+    ("approach", "方法"),
+    ("problem", "问题"),
+    ("task", "任务"),
+    ("system", "系统"),
+    ("language", "语言"),
+    ("text", "文本"),
+    ("image", "图像"),
+    ("table", "表格"),
+    ("figure", "图"),
+    ("section", "节"),
+    ("chapter", "章"),
+    ("page", "页"),
+    ("example", "例"),
+    ("case", "情形"),
+    ("time", "时间"),
+    ("year", "年"),
+    ("years", "年"),
+    ("number", "数"),
+    ("value", "值"),
+    ("values", "值"),
+    ("high", "高"),
+    ("low", "低"),
+    ("large", "大"),
+    ("small", "小"),
+    ("good", "好"),
+    ("best", "最佳"),
+    ("better", "更好"),
+    ("based", "基于"),
+    ("such", "此类"),
+    ("than", "比"),
+    ("also", "也"),
+    ("but", "但"),
+    ("however", "然而"),
+    ("therefore", "因此"),
+    ("thus", "由此"),
+    ("when", "当"),
+    ("where", "其中"),
+    ("which", "其"),
+    ("who", "谁"),
+    ("what", "什么"),
+    ("how", "如何"),
+    ("why", "为何"),
+    ("because", "因为"),
+    ("between", "之间"),
+    ("during", "期间"),
+    ("after", "之后"),
+    ("before", "之前"),
+    ("over", "超过"),
+    ("under", "低于"),
+    ("into", "进入"),
+    ("onto", "到"),
+    ("about", "关于"),
+    ("propose", "提出"),
+    ("proposed", "提出了"),
+    ("show", "表明"),
+    ("shows", "表明"),
+    ("shown", "已表明"),
+    ("provide", "提供"),
+    ("gives", "给出"),
+    ("given", "给定"),
+    ("find", "发现"),
+    ("found", "发现"),
+    ("make", "使得"),
+    ("makes", "使得"),
+    ("made", "作出了"),
+    ("include", "包括"),
+    ("includes", "包括"),
+    ("including", "包括"),
+    ("following", "如下"),
+    ("above", "上述"),
+    ("below", "下面"),
+    ("both", "两者"),
+    ("only", "仅"),
+    ("very", "很"),
+    ("as", "如同"),
+    ("so", "因此"),
+    ("if", "若"),
+    ("then", "则"),
+    ("one", "一"),
+    ("two", "二"),
+    ("three", "三"),
+    ("text.", "文本。"),
+    ("model.", "模型。"),
+    ("results.", "结果。"),
 ];
 
 impl MockZhProvider {
@@ -2672,7 +2833,11 @@ impl MockZhProvider {
             Some(zh) => {
                 // Final sentence punctuation becomes a full stop when the
                 // whole token ends a sentence.
-                let suffix = if suffix == "." { "。" } else { suffix.as_str() };
+                let suffix = if suffix == "." {
+                    "。"
+                } else {
+                    suffix.as_str()
+                };
                 format!("{prefix}{zh}{suffix}")
             }
             None => {
@@ -2681,7 +2846,10 @@ impl MockZhProvider {
                 // every other unknown word becomes deterministic pseudo-Han
                 // from a common-character pool, so the output never carries
                 // the source verbatim and the density stays realistic.
-                if core.chars().all(|ch| ch.is_ascii_digit() || ch.is_ascii_punctuation()) {
+                if core
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || ch.is_ascii_punctuation())
+                {
                     return token.to_string();
                 }
                 format!("{prefix}{}{suffix}", pseudo_han(core))
@@ -2792,9 +2960,9 @@ fn split_markup_runs(text: &str) -> Vec<(bool /*is_tag*/, &str)> {
                     .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
                     .collect();
                 let is_tag = !name.is_empty()
-                    && inner.chars().all(|ch| {
-                        ch == '/' || ch.is_ascii_alphanumeric() || ch == '_'
-                    });
+                    && inner
+                        .chars()
+                        .all(|ch| ch == '/' || ch.is_ascii_alphanumeric() || ch == '_');
                 if is_tag {
                     if start < i {
                         out.push((false, &text[start..i]));
@@ -2847,8 +3015,8 @@ impl TranslationProvider for PerturbationProvider {
 
         let pct = self.expansion_pct();
         let source_chars: Vec<char> = text.chars().collect();
-        let target_len = ((source_chars.len() as u64 * (100 + u64::from(pct))) / 100)
-            .max(1) as usize;
+        let target_len =
+            ((source_chars.len() as u64 * (100 + u64::from(pct))) / 100).max(1) as usize;
 
         // Fisher-Yates over words with the seeded stream, then grow by
         // cycling the shuffled words with random case flips for ASCII.
@@ -2891,7 +3059,9 @@ impl TranslationProvider for PerturbationProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Block, Glyph, GlyphFlags, GlyphText, Line, LayoutPage, NO_MCID, PageBox, Point, TextRun};
+    use crate::{
+        Block, Glyph, GlyphFlags, GlyphText, LayoutPage, Line, PageBox, Point, TextRun, NO_MCID,
+    };
 
     fn glyph(text: &str, font_size: Coord) -> Glyph {
         Glyph {
@@ -2979,8 +3149,13 @@ mod tests {
         page.group();
         // Force the block split the grouping pass may or may not make.
         if page.blocks.len() < 2 {
-            let heading_line =
-                line_with_run(&mut page, "Heading", 24 * m, Rect::new(0, 400 * m, 200 * m, 430 * m), 420 * m);
+            let heading_line = line_with_run(
+                &mut page,
+                "Heading",
+                24 * m,
+                Rect::new(0, 400 * m, 200 * m, 430 * m),
+                420 * m,
+            );
             let body_line = line_with_run(
                 &mut page,
                 "Body text follows here.",
@@ -3008,7 +3183,10 @@ mod tests {
         assert_eq!(heading.size_pt, 24.0);
         let body = &paragraphs[1];
         assert_eq!(body.class, SemClass::Body);
-        assert_ne!(body.style_id, heading.style_id, "different sizes, different styles");
+        assert_ne!(
+            body.style_id, heading.style_id,
+            "different sizes, different styles"
+        );
     }
 
     #[test]
@@ -3092,7 +3270,10 @@ mod tests {
         let first = a.translate(7, text);
         let second = b.translate(7, text);
         assert_eq!(first, second, "same seed + same paragraph id = same output");
-        assert!(first.chars().count() > text.chars().count(), "expansion: {first}");
+        assert!(
+            first.chars().count() > text.chars().count(),
+            "expansion: {first}"
+        );
         let mut c = PerturbationProvider::new(42, 15, 60);
         let other = c.translate(8, text);
         assert_ne!(first, other, "different paragraph ids diverge");
@@ -3135,7 +3316,7 @@ mod tests {
             status: ParagraphStatus::Pending,
             line_anchored: false,
             has_vertical_line: false,
-        cell: false,
+            cell: false,
         });
         ir.pages[0].paragraphs.push(Paragraph {
             id: 2,
@@ -3151,13 +3332,22 @@ mod tests {
             status: ParagraphStatus::Pending,
             line_anchored: false,
             has_vertical_line: false,
-        cell: false,
+            cell: false,
         });
         ir.apply_translation(&mut PerturbationProvider::new(1, 20, 20));
-        assert_eq!(ir.pages[0].paragraphs[0].status, ParagraphStatus::Translated);
+        assert_eq!(
+            ir.pages[0].paragraphs[0].status,
+            ParagraphStatus::Translated
+        );
         assert!(ir.pages[0].paragraphs[0].translation.is_some());
-        assert_eq!(ir.pages[0].paragraphs[1].status, ParagraphStatus::Untranslated);
-        assert_eq!(ir.pages[0].paragraphs[2].status, ParagraphStatus::Untranslated);
+        assert_eq!(
+            ir.pages[0].paragraphs[1].status,
+            ParagraphStatus::Untranslated
+        );
+        assert_eq!(
+            ir.pages[0].paragraphs[2].status,
+            ParagraphStatus::Untranslated
+        );
         let assoc = ir.associations();
         assert_eq!(assoc.len(), 3);
     }
@@ -3170,10 +3360,14 @@ mod tests {
             &mut id,
         );
         // Two numeric citations carved out, in order, the rest text.
-        let placeholders: Vec<&str> = text.segments.iter().filter_map(|seg| match seg {
-            Seg::Placeholder(ph) => Some(ph.text.as_str()),
-            _ => None,
-        }).collect();
+        let placeholders: Vec<&str> = text
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg::Placeholder(ph) => Some(ph.text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(placeholders, vec!["[1]", "[2, 3-5]"]);
         assert!(matches!(text.segments.first(), Some(Seg::Text(t)) if t.starts_with("Prior work")));
         assert!(text.segments.len() >= 5);
@@ -3186,7 +3380,11 @@ mod tests {
         assert!(!text.translatable_text().contains("[1]"));
         let mut provider = PerturbationProvider::new(3, 30, 30);
         let mut ir = DocIr::default();
-        ir.pages.push(SemPage { index: 0, size: [612 * 1_000_000, 792 * 1_000_000], paragraphs: Vec::new() });
+        ir.pages.push(SemPage {
+            index: 0,
+            size: [612 * 1_000_000, 792 * 1_000_000],
+            paragraphs: Vec::new(),
+        });
         ir.pages[0].paragraphs.push(Paragraph {
             id: 0,
             src_page: 0,
@@ -3201,7 +3399,7 @@ mod tests {
             status: ParagraphStatus::Pending,
             line_anchored: false,
             has_vertical_line: false,
-        cell: false,
+            cell: false,
         });
         let text_segments_count = ir.pages[0].paragraphs[0].text.segments.len();
         ir.apply_translation(&mut provider);
@@ -3212,10 +3410,14 @@ mod tests {
         // Mirrors the source segmentation: same segment count.
         assert_eq!(translation.segments.len(), text_segments_count);
         // Placeholders survived verbatim, in order.
-        let kept: Vec<&str> = translation.segments.iter().filter_map(|seg| match seg {
-            Seg::Placeholder(ph) => Some(ph.text.as_str()),
-            _ => None,
-        }).collect();
+        let kept: Vec<&str> = translation
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg::Placeholder(ph) => Some(ph.text.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(kept, vec!["[1]", "[2, 3-5]"]);
         // The translated display has the citations intact.
         assert!(translation.display_text().contains("[1]"));
@@ -3251,7 +3453,10 @@ mod formula_tests {
     fn math_font_lines_become_formula_placeholders() {
         let mut id = 100;
         let seg = SegText::from_source_lines(
-            &[SourceLineSeed { text: "E = mc2 with caveat", font: "CMMI12" }],
+            &[SourceLineSeed {
+                text: "E = mc2 with caveat",
+                font: "CMMI12",
+            }],
             &mut id,
         );
         let placeholder = match seg.segments.first() {
@@ -3264,7 +3469,10 @@ mod formula_tests {
         // MathJax, MathType and STIX variants match too.
         for font in ["MathJax_Main", "MTMI-Adobe", "STIXGeneral"] {
             let seg = SegText::from_source_lines(
-                &[SourceLineSeed { text: "x + 1", font }],
+                &[SourceLineSeed {
+                    text: "x + 1",
+                    font,
+                }],
                 &mut 0,
             );
             assert!(
@@ -3305,8 +3513,14 @@ mod formula_tests {
     fn citations_still_carve_inside_text_lines() {
         let seg = SegText::from_source_lines(
             &[
-                SourceLineSeed { text: "Prior work [1] agrees.", font: "Helvetica" },
-                SourceLineSeed { text: "x = α + β", font: "CMSY10" },
+                SourceLineSeed {
+                    text: "Prior work [1] agrees.",
+                    font: "Helvetica",
+                },
+                SourceLineSeed {
+                    text: "x = α + β",
+                    font: "CMSY10",
+                },
             ],
             &mut 0,
         );
@@ -3331,9 +3545,18 @@ mod formula_tests {
         // receives the prose; the formula placeholder survives untouched.
         let mut seg = SegText::from_source_lines(
             &[
-                SourceLineSeed { text: "The energy obeys", font: "Times" },
-                SourceLineSeed { text: "E = ∑ pᵢvᵢ", font: "CMMI10" },
-                SourceLineSeed { text: "under all conditions.", font: "Times" },
+                SourceLineSeed {
+                    text: "The energy obeys",
+                    font: "Times",
+                },
+                SourceLineSeed {
+                    text: "E = ∑ pᵢvᵢ",
+                    font: "CMMI10",
+                },
+                SourceLineSeed {
+                    text: "under all conditions.",
+                    font: "Times",
+                },
             ],
             &mut 0,
         );
@@ -3356,7 +3579,10 @@ mod shift_mock_tests {
         // ASCII 上界 0x7F 饱和：0x7E '~' -> 0x7F, 0x7F 不再进位
         assert_eq!(provider.translate(0, "\u{7e}\u{7f}"), "\u{7f}\u{7f}");
         // 非 ASCII 在 Unicode 内 +1：'中'(U+4E2D) -> U+4E2E
-        assert_eq!(provider.translate(0, "\u{4e2d}\u{4e2e}"), "\u{4e2e}\u{4e2f}");
+        assert_eq!(
+            provider.translate(0, "\u{4e2d}\u{4e2e}"),
+            "\u{4e2e}\u{4e2f}"
+        );
         // char::MAX 饱和
         assert_eq!(provider.translate(0, "\u{10ffff}"), "\u{10ffff}");
         // 空白逐字保留（普通空格、制表、换行）
@@ -3470,7 +3696,10 @@ mod cell_grid_tests {
             line(
                 "First second",
                 10.0,
-                vec![run("First", 4.0, "Helvetica"), run("second", 60.0, "Helvetica")],
+                vec![
+                    run("First", 4.0, "Helvetica"),
+                    run("second", 60.0, "Helvetica"),
+                ],
             ),
         ];
         let mut next_placeholder = 0;
@@ -3484,7 +3713,10 @@ mod cell_grid_tests {
         assert!(paragraphs[0].cell);
         assert!(!paragraphs[0].line_anchored);
         assert_eq!(
-            paragraphs.iter().map(|paragraph| paragraph.id).collect::<Vec<_>>(),
+            paragraphs
+                .iter()
+                .map(|paragraph| paragraph.id)
+                .collect::<Vec<_>>(),
             vec![8, 9],
             "fresh ids after the page maximum"
         );
@@ -3517,7 +3749,10 @@ mod cell_grid_tests {
         let lines = vec![line(
             "left right",
             20.0,
-            vec![run("left", 4.0, "Helvetica"), run("right", 80.0, "Helvetica")],
+            vec![
+                run("left", 4.0, "Helvetica"),
+                run("right", 80.0, "Helvetica"),
+            ],
         )];
         let mut next_placeholder = 0;
         let (paragraphs, source_lines) = apply_cell_grids(
@@ -3558,16 +3793,21 @@ mod style_span_tests {
             run("bold", 45_000_000, 20_000_000, "Helvetica-Bold"),
             run(" regular", 70_000_000, 40_000_000, "Helvetica"),
         ];
-        let (text, spans) =
-            styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("mixed styles");
+        let (text, spans) = styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("mixed styles");
         assert_eq!(text, "regular bold regular");
         // Gap inserts a space before the bold run; the spans cover the text.
         assert_eq!(spans.len(), 3);
         assert_eq!((spans[0].start, spans[0].end), (0, 8));
         assert!(!spans[0].bold);
         assert!(spans[1].bold && !spans[1].italic);
-        assert_eq!(&text[spans[1].start as usize..spans[1].end as usize], "bold");
-        assert_eq!(&text[spans[2].start as usize..spans[2].end as usize], " regular");
+        assert_eq!(
+            &text[spans[1].start as usize..spans[1].end as usize],
+            "bold"
+        );
+        assert_eq!(
+            &text[spans[2].start as usize..spans[2].end as usize],
+            " regular"
+        );
     }
 
     #[test]
@@ -3579,8 +3819,7 @@ mod style_span_tests {
         // The merged text is authoritative even for a uniform line (the
         // word slots split it at the same gap rule); a uniform line simply
         // carries no inline style spans.
-        let (text, spans) =
-            styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("merged text");
+        let (text, spans) = styled_runs(&runs, 10 * MICRO_POINTS_PER_POINT).expect("merged text");
         assert_eq!(text, "all regular");
         assert!(spans.is_empty());
     }

@@ -116,7 +116,10 @@ impl LayoutPage {
                 let half = item.font_size.max(0.0) * 0.5;
                 for (x, y) in [
                     (item.origin[0], item.origin[1]),
-                    (item.origin[0] + item.advance[0], item.origin[1] + item.advance[1]),
+                    (
+                        item.origin[0] + item.advance[0],
+                        item.origin[1] + item.advance[1],
+                    ),
                 ] {
                     for sign in [-1.0, 1.0] {
                         let px = x + nx * half * sign;
