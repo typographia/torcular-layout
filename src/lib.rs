@@ -1937,7 +1937,10 @@ fn build_runs(
             let mut text = String::new();
             if !compact_text {
                 text = String::with_capacity(128);
-                if pdfium && glyph.flags.synthetic_space_before() {
+                // A whitespace glyph the interpreter dropped still separates
+                // two words; the flag lives on the next glyph, including the
+                // first glyph of a new run (FRC_33/34/37 split the show op).
+                if glyph.flags.synthetic_space_before() {
                     text.push(' ');
                 }
                 push_glyph_text(texts, glyph.text, &mut text);
@@ -3107,6 +3110,31 @@ mod tests {
         // The line origin is the logical start (right edge) and the advance
         // runs leftward.
         assert!(lines[0].advance[0] < 0.0, "advance={:?}", lines[0].advance);
+    }
+
+    #[test]
+    fn synthetic_space_survives_a_run_split() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut first = glyph_at_size(">>", 100 * m, 200 * m, 12);
+        first.text_object = 1;
+        let mut second = glyph_at_size("endobj", 114 * m, 200 * m, 12);
+        second.text_object = 2;
+        second.flags.set_synthetic_space_before(true);
+        let mut page = LayoutPage::new(1, PageBox::default());
+        page.set_glyphs(vec![first, second]);
+        page.group();
+        let lines = page.text_item_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].text.contains('>') && lines[0].text.contains("endobj"),
+            "text={:?}",
+            lines[0].text
+        );
+        assert!(
+            lines[0].text.contains(" >>") || lines[0].text.contains(">> "),
+            "synthetic space missing: {:?}",
+            lines[0].text
+        );
     }
 
     #[test]
