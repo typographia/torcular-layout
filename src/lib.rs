@@ -755,6 +755,14 @@ pub struct TextItemSpan {
     /// exclusive).  Slicing `text` by this range yields the span text.
     pub start: u32,
     pub end: u32,
+    /// Visual origin in PDF points: the left edge along the writing axis for
+    /// horizontal spans, the item origin for vertical spans.
+    pub origin: [f64; 2],
+    /// Positive advance along the writing axis, in PDF points.
+    pub advance: [f64; 2],
+    pub font_size: f64,
+    pub rtl: bool,
+    pub vertical: bool,
 }
 
 /// One item-level line: items sharing a writing axis and baseline.  Built
@@ -1326,6 +1334,11 @@ impl LayoutPage {
                 item: *id as u32,
                 start: start as u32,
                 end: text.chars().count() as u32,
+                origin: item.origin,
+                advance: item.advance,
+                font_size: item.font_size,
+                rtl: item.dir == TextDirection::Rtl,
+                vertical: true,
             });
         }
         let levels = vec![0; text.chars().count()];
@@ -1348,6 +1361,8 @@ impl LayoutPage {
 
         struct Token {
             position: f64,
+            end: f64,
+            baseline: f64,
             item: usize,
             glyph: usize,
             ch: char,
@@ -1363,9 +1378,15 @@ impl LayoutPage {
                     continue;
                 };
                 let position = (view.origin.x as f64 * ux + view.origin.y as f64 * uy) / SCALE;
+                let advance =
+                    (view.advance.x as f64 * ux + view.advance.y as f64 * uy) / SCALE;
+                let end = position + advance;
+                let baseline = view.origin.y as f64 / SCALE;
                 if view.glyph.flags.synthetic_space_before() {
                     tokens.push(Token {
                         position,
+                        end,
+                        baseline,
                         item: *id,
                         glyph: index,
                         ch: ' ',
@@ -1375,6 +1396,8 @@ impl LayoutPage {
                 for ch in text.chars() {
                     tokens.push(Token {
                         position,
+                        end,
+                        baseline,
                         item: *id,
                         glyph: index,
                         ch,
@@ -1390,8 +1413,11 @@ impl LayoutPage {
 
         let mut visual = String::new();
         let mut owners: Vec<usize> = Vec::with_capacity(tokens.len());
+        // (visual start, visual end, baseline) per visual character.
+        let mut geometry: Vec<(f64, f64, f64)> = Vec::with_capacity(tokens.len());
         let mut glyph = usize::MAX;
         let mut glyph_end = 0.0;
+        let mut baseline = 0.0;
         for token in &tokens {
             if token.glyph != glyph {
                 if glyph != usize::MAX {
@@ -1408,16 +1434,16 @@ impl LayoutPage {
                     {
                         visual.push(' ');
                         owners.push(owners.last().copied().unwrap_or(token.item));
+                        geometry.push((glyph_end, token.position, baseline));
                     }
                 }
                 glyph = token.glyph;
-                glyph_end = self.glyph(token.glyph).map_or(token.position, |view| {
-                    token.position
-                        + (view.advance.x as f64 * ux + view.advance.y as f64 * uy) / SCALE
-                });
+                glyph_end = token.end;
+                baseline = token.baseline;
             }
             visual.push(token.ch);
             owners.push(token.item);
+            geometry.push((token.position, token.end, token.baseline));
         }
 
         let (text, levels, order) = bidi_with_base(&visual, rtl);
@@ -1434,7 +1460,40 @@ impl LayoutPage {
                 item: item as u32,
                 start: output as u32,
                 end: output as u32 + 1,
+                origin: [0.0; 2],
+                advance: [0.0; 2],
+                font_size: 0.0,
+                rtl: false,
+                vertical: false,
             });
+        }
+        for span in &mut spans {
+            let mut left = f64::INFINITY;
+            let mut right = f64::NEG_INFINITY;
+            let mut baseline = 0.0;
+            let mut first = true;
+            for output in span.start..span.end {
+                let input = order[output as usize];
+                let (start, end, line) = geometry[input];
+                left = left.min(start);
+                right = right.max(end);
+                if first {
+                    baseline = line;
+                    first = false;
+                }
+            }
+            let width = (right - left).max(0.0);
+            let span_text: String = text
+                .chars()
+                .skip(span.start as usize)
+                .take((span.end - span.start) as usize)
+                .collect();
+            let item = &items[span.item as usize];
+            span.origin = [left, baseline];
+            span.advance = [width * ux, width * uy];
+            span.font_size = item.font_size;
+            span.rtl = item_direction(&span_text, item.dir) == TextDirection::Rtl;
+            span.vertical = false;
         }
         let mut items_order: Vec<usize> = Vec::new();
         for span in &spans {
