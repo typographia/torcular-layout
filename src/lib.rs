@@ -758,10 +758,10 @@ pub struct TextItemLine {
     pub angle_deg: f64,
     pub vertical: bool,
     pub rtl: bool,
-    /// UBA-style level per item (`items` order): 0 LTR, 1 RTL, 2 number or
-    /// LTR run inside an RTL paragraph.  Full reordering stays in the line
-    /// text path; this gives item consumers the level they need for bidi
-    /// selection and overlay direction.
+    /// Resolved UAX#9 level for every character of `text`, in `text`
+    /// order.  The levels are computed on the assembled line text, so nested
+    /// runs keep their resolved levels; vertical lines use 0 because UAX#9
+    /// does not apply to them.
     pub levels: Vec<u8>,
 }
 
@@ -1263,7 +1263,6 @@ impl LayoutPage {
                     }
                 }
                 let mut text = String::new();
-                let mut advance_end = project(&items[order[0]], ux, uy);
                 for (position, id) in order.iter().enumerate() {
                     let item = &items[*id];
                     if position > 0 {
@@ -1280,34 +1279,24 @@ impl LayoutPage {
                         }
                     }
                     text.push_str(&item.text);
-                    advance_end =
-                        project(item, ux, uy) + item.advance[0] * ux + item.advance[1] * uy;
                 }
-                let first = &items[order[0]];
-                let last = &items[*order.last().unwrap()];
-                let end_x = last.origin[0] + last.advance[0];
-                let end_y = last.origin[1] + last.advance[1];
                 let rtl = order
                     .iter()
                     .filter(|id| items[**id].dir == TextDirection::Rtl)
                     .count()
                     * 2
                     > order.len();
-                let levels = order
-                    .iter()
-                    .map(|id| {
-                        let text = &items[*id].text;
-                        if text.chars().any(flow::is_rtl) {
-                            1
-                        } else if text.chars().any(char::is_numeric) {
-                            2
-                        } else if rtl {
-                            2
-                        } else {
-                            0
-                        }
-                    })
-                    .collect();
+                // One resolved level per character of `text`; vertical lines
+                // have no UAX#9 line ordering.
+                let levels = if vertical {
+                    vec![0; text.chars().count()]
+                } else {
+                    character_levels(&text, rtl)
+                };
+                let first = &items[order[0]];
+                let last = &items[*order.last().unwrap()];
+                let end_x = last.origin[0] + last.advance[0];
+                let end_y = last.origin[1] + last.advance[1];
                 lines.push(TextItemLine {
                     items: order.iter().map(|id| *id as u32).collect(),
                     text,
@@ -2238,6 +2227,35 @@ fn item_direction(text: &str, fallback: TextDirection) -> TextDirection {
     fallback
 }
 
+/// Resolved UAX#9 level for every character of an assembled line.  The
+/// line text path has already applied the visual-to-logical reorder, so the
+/// levels are read in `text` order and no second permutation is applied.
+fn character_levels(text: &str, rtl: bool) -> Vec<u8> {
+    use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
+
+    let count = text.chars().count();
+    // ASCII has no right-to-left classes; skip the char table walk for
+    // ordinary Latin lines.
+    if text.is_ascii()
+        || !text
+            .chars()
+            .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
+    {
+        return vec![0; count];
+    }
+
+    let base = rtl.then_some(Level::rtl());
+    let info = BidiInfo::new(text, base);
+    let mut levels = Vec::with_capacity(count);
+    for paragraph in &info.paragraphs {
+        let start = text[..paragraph.range.start].chars().count();
+        let end = start + text[paragraph.range.clone()].chars().count();
+        let resolved = info.reordered_levels_per_char(paragraph, paragraph.range.clone());
+        levels.extend(resolved[start..end].iter().map(|level| level.number()));
+    }
+    levels
+}
+
 fn logical_line_text(text: String) -> String {
     // 兼容模式（pdfjs-bidi feature）：pdf.js 的遗留 bidi 算法逐位对齐
     // T1 文本 oracle；默认路径 = unicode_bidi 的现代 UAX#9。
@@ -3107,6 +3125,7 @@ mod tests {
         assert_eq!(lines[0].items.len(), 2, "two item spans must survive");
         assert!(lines[0].rtl, "line should be RTL");
         assert_eq!(lines[0].text, "اب", "RTL items must be in logical order");
+        assert_eq!(lines[0].levels, vec![1, 1], "one level per character");
         // The line origin is the logical start (right edge) and the advance
         // runs leftward.
         assert!(lines[0].advance[0] < 0.0, "advance={:?}", lines[0].advance);
@@ -3158,6 +3177,18 @@ mod tests {
             .filter(|ch| !ch.is_whitespace())
             .collect();
         assert_eq!(logical, "Aاب", "logical order, not paint order");
+        let levels: Vec<u8> = lines[0]
+            .text
+            .chars()
+            .zip(&lines[0].levels)
+            .filter(|(ch, _)| !ch.is_whitespace())
+            .map(|(_, level)| *level)
+            .collect();
+        assert_eq!(
+            levels,
+            vec![0, 1, 1],
+            "levels follow the logical text, not the item list"
+        );
     }
 
     #[test]
@@ -3318,6 +3349,20 @@ mod tests {
     fn visual_rtl_text_is_reordered_to_logical_order() {
         assert_eq!(logical_line_text("םולש".to_string()), "שלום");
         assert_eq!(logical_line_text("abc".to_string()), "abc");
+    }
+
+    #[test]
+    fn character_levels_are_one_per_character() {
+        for text in ["abc", "اب", "Aاب", "123 ا 456"] {
+            assert_eq!(
+                character_levels(text, false).len(),
+                text.chars().count(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(character_levels("abc", false), vec![0, 0, 0]);
+        assert_eq!(character_levels("اب", true), vec![1, 1]);
+        assert_eq!(character_levels("Aاب", false), vec![0, 1, 1]);
     }
 
     #[test]
