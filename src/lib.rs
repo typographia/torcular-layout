@@ -745,13 +745,28 @@ pub struct TextItem {
     pub eol: bool,
 }
 
+/// One contiguous piece of an item inside a line.  Mixed-direction items are
+/// split at bidi boundaries, so one item may contribute several spans.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TextItemSpan {
+    /// Index into [`LayoutPage::text_items`].
+    pub item: u32,
+    /// Character range in [`TextItemLine::text`] (start inclusive, end
+    /// exclusive).  Slicing `text` by this range yields the span text.
+    pub start: u32,
+    pub end: u32,
+}
+
 /// One item-level line: items sharing a writing axis and baseline.  Built
 /// from [`TextItem`]s, so it keeps a continuous angle and can split at a
 /// column gap (a same-baseline left/right pair is two lines, not one).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TextItemLine {
-    /// Indices into [`LayoutPage::text_items`].
+    /// Indices into [`LayoutPage::text_items`], in first-appearance order.
     pub items: Vec<u32>,
+    /// Ordered spans covering `text`.  An item split at a bidi boundary
+    /// appears more than once.
+    pub spans: Vec<TextItemSpan>,
     pub text: String,
     pub origin: [f64; 2],
     pub advance: [f64; 2],
@@ -1243,62 +1258,28 @@ impl LayoutPage {
                     continue;
                 }
                 let slice = &ids[start..k];
-                // In an LTR line the paint order lists an embedded RTL run
-                // right-to-left, so reverse each contiguous RTL group to get
-                // the item order pdf.js reports for the logical line.
-                let mut order = slice.to_vec();
-                if !base_rtl {
-                    let mut position = 0;
-                    while position < order.len() {
-                        if items[order[position]].dir == TextDirection::Rtl {
-                            let mut end = position + 1;
-                            while end < order.len() && items[order[end]].dir == TextDirection::Rtl {
-                                end += 1;
-                            }
-                            order[position..end].reverse();
-                            position = end;
-                        } else {
-                            position += 1;
-                        }
-                    }
-                }
-                let mut text = String::new();
-                for (position, id) in order.iter().enumerate() {
-                    let item = &items[*id];
-                    if position > 0 {
-                        let previous = &items[order[position - 1]];
-                        let previous_start = project(previous, ux, uy);
-                        let previous_end = project(item, ux, uy);
-                        let previous_advance = previous.advance[0] * ux + previous.advance[1] * uy;
-                        let item_advance = item.advance[0] * ux + item.advance[1] * uy;
-                        let previous_right = previous_start.max(previous_start + previous_advance);
-                        let item_left = previous_end.min(previous_end + item_advance);
-                        let font = item.font_size.max(1.0);
-                        if item_left - previous_right > 0.25 * font {
-                            text.push(' ');
-                        }
-                    }
-                    text.push_str(&item.text);
-                }
-                let rtl = order
+                let rtl = slice
                     .iter()
                     .filter(|id| items[**id].dir == TextDirection::Rtl)
                     .count()
                     * 2
-                    > order.len();
-                // One resolved level per character of `text`; vertical lines
-                // have no UAX#9 line ordering.
-                let levels = if vertical {
-                    vec![0; text.chars().count()]
+                    > slice.len();
+                let (text, levels, spans, items_order) = if vertical {
+                    self.assemble_vertical_line(items, slice, ux, uy)
                 } else {
-                    character_levels(&text, rtl)
+                    self.assemble_horizontal_line(items, slice, ux, uy, rtl)
                 };
-                let first = &items[order[0]];
-                let last = &items[*order.last().unwrap()];
+                if items_order.is_empty() {
+                    start = k;
+                    continue;
+                }
+                let first = &items[items_order[0]];
+                let last = &items[*items_order.last().unwrap()];
                 let end_x = last.origin[0] + last.advance[0];
                 let end_y = last.origin[1] + last.advance[1];
                 lines.push(TextItemLine {
-                    items: order.iter().map(|id| *id as u32).collect(),
+                    items: items_order.iter().map(|id| *id as u32).collect(),
+                    spans,
                     text,
                     origin: first.origin,
                     advance: [end_x - first.origin[0], end_y - first.origin[1]],
@@ -1311,6 +1292,158 @@ impl LayoutPage {
             }
         }
         lines
+    }
+
+    /// Assemble a vertical line.  UAX#9 does not apply to vertical writing,
+    /// so item texts keep their order and every character level is 0.
+    fn assemble_vertical_line(
+        &self,
+        items: &[TextItem],
+        ids: &[usize],
+        ux: f64,
+        uy: f64,
+    ) -> (String, Vec<u8>, Vec<TextItemSpan>, Vec<usize>) {
+        let project = |item: &TextItem| item.origin[0] * ux + item.origin[1] * uy;
+        let mut text = String::new();
+        let mut spans = Vec::with_capacity(ids.len());
+        for (position, id) in ids.iter().enumerate() {
+            let item = &items[*id];
+            if position > 0 {
+                let previous = &items[ids[position - 1]];
+                let previous_start = project(previous);
+                let previous_advance = previous.advance[0] * ux + previous.advance[1] * uy;
+                let item_start = project(item);
+                let item_advance = item.advance[0] * ux + item.advance[1] * uy;
+                let previous_right = previous_start.max(previous_start + previous_advance);
+                let item_left = item_start.min(item_start + item_advance);
+                if item_left - previous_right > 0.25 * item.font_size.max(1.0) {
+                    text.push(' ');
+                }
+            }
+            let start = text.chars().count();
+            text.push_str(&item.text);
+            spans.push(TextItemSpan {
+                item: *id as u32,
+                start: start as u32,
+                end: text.chars().count() as u32,
+            });
+        }
+        let levels = vec![0; text.chars().count()];
+        (text, levels, spans, ids.to_vec())
+    }
+
+    /// Assemble a horizontal line from glyphs in visual left-to-right order,
+    /// then apply UAX#9 with the line's base direction.  The result is
+    /// logical, and `spans` records which item each output character came
+    /// from; a mixed-direction item is split where bidi reorders it.
+    fn assemble_horizontal_line(
+        &self,
+        items: &[TextItem],
+        ids: &[usize],
+        ux: f64,
+        uy: f64,
+        rtl: bool,
+    ) -> (String, Vec<u8>, Vec<TextItemSpan>, Vec<usize>) {
+        const SCALE: f64 = 1_000_000.0;
+
+        struct Token {
+            position: f64,
+            item: usize,
+            glyph: usize,
+            ch: char,
+        }
+
+        let mut tokens: Vec<Token> = Vec::new();
+        for id in ids {
+            let item = &items[*id];
+            let start = item.glyph_start as usize;
+            let end = start + item.glyph_len as usize;
+            for index in start..end {
+                let Some(view) = self.glyph(index) else {
+                    continue;
+                };
+                let position = (view.origin.x as f64 * ux + view.origin.y as f64 * uy) / SCALE;
+                if view.glyph.flags.synthetic_space_before() {
+                    tokens.push(Token {
+                        position,
+                        item: *id,
+                        glyph: index,
+                        ch: ' ',
+                    });
+                }
+                let text = self.text(view.glyph.text);
+                for ch in text.chars() {
+                    tokens.push(Token {
+                        position,
+                        item: *id,
+                        glyph: index,
+                        ch,
+                    });
+                }
+            }
+        }
+        tokens.sort_by(|a, b| {
+            a.position
+                .partial_cmp(&b.position)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut visual = String::new();
+        let mut owners: Vec<usize> = Vec::with_capacity(tokens.len());
+        let mut glyph = usize::MAX;
+        let mut glyph_end = 0.0;
+        for token in &tokens {
+            if token.glyph != glyph {
+                if glyph != usize::MAX {
+                    let font = items[token.item].font_size.max(1.0);
+                    let previous = visual.chars().last().unwrap_or(' ');
+                    let ends_space = previous.is_whitespace();
+                    // RTL glyph boxes run leftward; the visual gap between
+                    // two of them is not a word space.
+                    let both_rtl = flow::is_rtl(previous) && flow::is_rtl(token.ch);
+                    if !both_rtl
+                        && token.position - glyph_end > 0.25 * font
+                        && !ends_space
+                        && !token.ch.is_whitespace()
+                    {
+                        visual.push(' ');
+                        owners.push(owners.last().copied().unwrap_or(token.item));
+                    }
+                }
+                glyph = token.glyph;
+                glyph_end = self.glyph(token.glyph).map_or(token.position, |view| {
+                    token.position
+                        + (view.advance.x as f64 * ux + view.advance.y as f64 * uy) / SCALE
+                });
+            }
+            visual.push(token.ch);
+            owners.push(token.item);
+        }
+
+        let (text, levels, order) = bidi_with_base(&visual, rtl);
+        let mut spans: Vec<TextItemSpan> = Vec::new();
+        for (output, input) in order.iter().enumerate() {
+            let item = owners.get(*input).copied().unwrap_or(0);
+            if let Some(last) = spans.last_mut() {
+                if last.item as usize == item && last.end as usize == output {
+                    last.end = output as u32 + 1;
+                    continue;
+                }
+            }
+            spans.push(TextItemSpan {
+                item: item as u32,
+                start: output as u32,
+                end: output as u32 + 1,
+            });
+        }
+        let mut items_order: Vec<usize> = Vec::new();
+        for span in &spans {
+            let item = span.item as usize;
+            if !items_order.contains(&item) {
+                items_order.push(item);
+            }
+        }
+        (text, levels, spans, items_order)
     }
 
     /// The contiguous runs of one line.
@@ -2227,33 +2360,37 @@ fn item_direction(text: &str, fallback: TextDirection) -> TextDirection {
     fallback
 }
 
-/// Resolved UAX#9 level for every character of an assembled line.  The
-/// line text path has already applied the visual-to-logical reorder, so the
-/// levels are read in `text` order and no second permutation is applied.
-fn character_levels(text: &str, rtl: bool) -> Vec<u8> {
-    use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
+/// Apply UAX#9 to a visual left-to-right line and return the logical text,
+/// one resolved level per output character, and `order[output] = input`
+/// character indices.
+fn bidi_with_base(text: &str, rtl: bool) -> (String, Vec<u8>, Vec<usize>) {
+    use unicode_bidi::{BidiInfo, Level};
 
-    let count = text.chars().count();
-    // ASCII has no right-to-left classes; skip the char table walk for
-    // ordinary Latin lines.
-    if text.is_ascii()
-        || !text
-            .chars()
-            .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
-    {
-        return vec![0; count];
+    let chars: Vec<char> = text.chars().collect();
+    let count = chars.len();
+    if count == 0 {
+        return (String::new(), Vec::new(), Vec::new());
     }
-
     let base = rtl.then_some(Level::rtl());
     let info = BidiInfo::new(text, base);
-    let mut levels = Vec::with_capacity(count);
+    let mut out = String::with_capacity(text.len());
+    let mut out_levels = Vec::with_capacity(count);
+    let mut out_order = Vec::with_capacity(count);
     for paragraph in &info.paragraphs {
         let start = text[..paragraph.range.start].chars().count();
         let end = start + text[paragraph.range.clone()].chars().count();
-        let resolved = info.reordered_levels_per_char(paragraph, paragraph.range.clone());
-        levels.extend(resolved[start..end].iter().map(|level| level.number()));
+        if start == end {
+            continue;
+        }
+        let all_levels = info.reordered_levels_per_char(paragraph, paragraph.range.clone());
+        let levels = &all_levels[start..end];
+        for index in BidiInfo::reorder_visual(levels) {
+            out.push(chars[start + index]);
+            out_levels.push(levels[index].number());
+            out_order.push(start + index);
+        }
     }
-    levels
+    (out, out_levels, out_order)
 }
 
 fn logical_line_text(text: String) -> String {
@@ -3079,6 +3216,17 @@ mod tests {
         );
     }
 
+    fn assert_span_coverage(line: &TextItemLine) {
+        let mut start = 0u32;
+        for span in &line.spans {
+            assert_eq!(span.start, start, "spans must be contiguous");
+            assert!(span.end > span.start, "empty span");
+            start = span.end;
+        }
+        assert_eq!(start as usize, line.text.chars().count());
+        assert_eq!(line.levels.len(), line.text.chars().count());
+    }
+
     #[test]
     fn text_item_lines_split_a_column_gap() {
         let m = MICRO_POINTS_PER_POINT;
@@ -3126,6 +3274,7 @@ mod tests {
         assert!(lines[0].rtl, "line should be RTL");
         assert_eq!(lines[0].text, "اب", "RTL items must be in logical order");
         assert_eq!(lines[0].levels, vec![1, 1], "one level per character");
+        assert_span_coverage(&lines[0]);
         // The line origin is the logical start (right edge) and the advance
         // runs leftward.
         assert!(lines[0].advance[0] < 0.0, "advance={:?}", lines[0].advance);
@@ -3189,6 +3338,7 @@ mod tests {
             vec![0, 1, 1],
             "levels follow the logical text, not the item list"
         );
+        assert_span_coverage(&lines[0]);
     }
 
     #[test]
@@ -3352,17 +3502,16 @@ mod tests {
     }
 
     #[test]
-    fn character_levels_are_one_per_character() {
+    fn bidi_levels_are_one_per_character() {
         for text in ["abc", "اب", "Aاب", "123 ا 456"] {
-            assert_eq!(
-                character_levels(text, false).len(),
-                text.chars().count(),
-                "{text:?}"
-            );
+            let (logical, levels, order) = bidi_with_base(text, false);
+            assert_eq!(levels.len(), logical.chars().count(), "{text:?}");
+            assert_eq!(order.len(), logical.chars().count(), "{text:?}");
+            let mut sorted = order;
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..logical.chars().count()).collect::<Vec<_>>());
         }
-        assert_eq!(character_levels("abc", false), vec![0, 0, 0]);
-        assert_eq!(character_levels("اب", true), vec![1, 1]);
-        assert_eq!(character_levels("Aاب", false), vec![0, 1, 1]);
+        assert_eq!(bidi_with_base("abc", false).0, "abc");
     }
 
     #[test]
