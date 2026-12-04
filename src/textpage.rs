@@ -20,6 +20,12 @@ pub struct TextLine {
     pub orientation: i32,
     /// Shared marked-content id when every run on the line has the same one.
     pub mcid: Option<u32>,
+    /// Per-character boxes parallel to `text` (whitespace carries a zero
+    /// box).  Feeds word extraction, bounded text and hit tests.
+    pub char_boxes: Vec<Rect>,
+    /// One box per show object on the line: consecutive glyphs of one object
+    /// union their boxes (pdfium `GetRectArray`).
+    pub object_rects: Vec<Rect>,
     /// Item-level fields, present when the page was built from `TextItem`
     /// lines (`--order item`): full text matrix in micro-points, first item's
     /// face, bidi direction and the EOL marker.
@@ -172,6 +178,8 @@ impl LayoutPage {
                 dir: Some(first.dir),
                 has_eol: items[*line.items.last().unwrap() as usize].eol,
                 font_size: (first.font_size * 1_000_000.0).round() as Coord,
+                char_boxes: Vec::new(),
+                object_rects: Vec::new(),
             });
         }
         TextPage { lines }
@@ -412,6 +420,8 @@ impl LayoutPage {
                 dir: None,
                 has_eol: false,
                 font_size: 0,
+                char_boxes: Vec::new(),
+                object_rects: Vec::new(),
             });
         }
         TextPage { lines }
@@ -1151,6 +1161,11 @@ fn finish_line(
     let mut text = String::new();
     let mut pending_space = false;
     let mut bbox = line.runs[0].1;
+    // Per-character boxes and per-show-object boxes for the v2 map, word
+    // extraction and hit tests.  Synthetic spaces carry a zero box.
+    let mut char_boxes: Vec<Rect> = Vec::new();
+    let mut object_rects: Vec<Rect> = Vec::new();
+    let mut object_key: Option<u32> = None;
     let first_mcid = runs[line.runs[0].0].mcid;
     let mut mcid_shared = true;
 
@@ -1168,15 +1183,34 @@ fn finish_line(
         if run.mcid != first_mcid {
             mcid_shared = false;
         }
-        for ch in run.text.chars() {
+        if object_key != Some(run.show_object) {
+            object_key = Some(run.show_object);
+            object_rects.push(Rect::ZERO);
+        }
+        let chars: Vec<char> = run.text.chars().collect();
+        let per_glyph = chars.len() == run.glyph_len as usize;
+        for (offset, ch) in chars.iter().enumerate() {
+            let glyph_box = if per_glyph {
+                table.bbox_tight(run.glyph_start as usize + offset)
+            } else {
+                run_box
+            };
             if ch.is_whitespace() {
-                pending_space = !text.is_empty();
+                if !text.is_empty() {
+                    pending_space = true;
+                }
+                char_boxes.push(Rect::ZERO);
             } else {
                 if pending_space {
                     text.push(' ');
+                    char_boxes.push(Rect::ZERO);
                     pending_space = false;
                 }
-                text.push(ch);
+                text.push(*ch);
+                char_boxes.push(glyph_box);
+            }
+            if let Some(last) = object_rects.last_mut() {
+                *last = last.union(glyph_box);
             }
         }
     }
@@ -1193,6 +1227,8 @@ fn finish_line(
         dir: None,
         has_eol: false,
         font_size: 0,
+        char_boxes,
+        object_rects,
     })
 }
 
