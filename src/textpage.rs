@@ -1251,8 +1251,32 @@ impl LocalGeometry {
     }
 }
 
-/// pdfium treats a line break at a hyphen as a soft hyphen: the hyphen is
-/// dropped and the following alphanumeric text continues the same line
+/// `IsHyphenCode`: the hyphens pdfium dehyphenates on.
+const HYPHEN_CODES: [char; 2] = ['-', '\u{ad}'];
+/// Text-page code of a rewritten hyphen (`ProcessGenerateCharacter` sets
+/// unicode 0x2 / char type kHyphen; the buffer slot holds U+FFFE, which
+/// `IsControlChar` suppresses, so GetText carries `\x02`).
+const DEHYPHEN_MARKER: char = '\u{2}';
+
+/// pdfium's `AddCharInfo` normalizes the Latin ligature range U+FB00–U+FB06
+/// into their letter sequences (each sequence becomes separate kPiece
+/// characters in the text page).  These are the NFKC decompositions.
+fn ligature_expansion(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{fb00}' => Some("ff"),
+        '\u{fb01}' => Some("fi"),
+        '\u{fb02}' => Some("fl"),
+        '\u{fb03}' => Some("ffi"),
+        '\u{fb04}' => Some("ffl"),
+        '\u{fb05}' | '\u{fb06}' => Some("st"),
+        _ => None,
+    }
+}
+
+/// pdfium treats a line break at a hyphen as a soft hyphen: the previous
+/// line's hyphen is rewritten to a kHyphen character (text-page code `\x02`,
+/// U+FFFE in the character stream) and the following alphanumeric text
+/// continues the same line with no `\r\n` separator
 /// (`ProcessGenerateCharacter` -> `kHyphen`).  Join those lines after order
 /// construction so the text page matches the pdfium character stream.
 fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
@@ -1260,24 +1284,46 @@ fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
     while index + 1 < lines.len() {
         let current = lines[index].text.trim_end();
         let next = lines[index + 1].text.trim_start();
-        if current.ends_with('-') {
-            let previous_char = current[..current.len() - 1].chars().next_back();
-            let next_char = next.chars().next();
-            if previous_char.is_some_and(|ch| ch.is_alphabetic())
-                && next_char.is_some_and(|ch| ch.is_alphanumeric())
-            {
-                let mut text = String::with_capacity(current.len() + next.len());
-                text.push_str(&current[..current.len() - 1]);
-                text.push_str(next);
-                lines[index].text = text;
-                lines[index].bbox = lines[index].bbox.union(lines[index + 1].bbox);
-                lines.remove(index + 1);
-                // Keep scanning from the same line: a word may be hyphenated
-                // more than once across consecutive lines.
-                continue;
-            }
+        let Some(body) = HYPHEN_CODES
+            .iter()
+            .find_map(|hyphen| current.strip_suffix(*hyphen))
+        else {
+            index += 1;
+            continue;
+        };
+        let previous_char = body.chars().next_back();
+        let next_char = next.chars().next();
+        if !previous_char.is_some_and(|ch| ch.is_alphabetic())
+            || !next_char.is_some_and(|ch| ch.is_alphanumeric())
+        {
+            index += 1;
+            continue;
         }
-        index += 1;
+        let previous_len = lines[index].text.chars().count();
+        let mut text = String::with_capacity(body.len() + next.len() + 1);
+        text.push_str(body);
+        // pdfium rewrites the hyphen's text-page slot with U+0002 and flags
+        // the character kHyphen; U+FFFE never reaches GetText.
+        text.push(DEHYPHEN_MARKER);
+        text.push_str(next);
+        lines[index].text = text;
+        lines[index].bbox = lines[index].bbox.union(lines[index + 1].bbox);
+        // The marker occupies the hyphen's character slot, so the
+        // per-character boxes concatenate; pad to the invariant (one box per
+        // character) if a previous merge broke it.
+        let mut char_boxes = std::mem::take(&mut lines[index].char_boxes);
+        char_boxes.resize(previous_len, Rect::ZERO);
+        let next_len = lines[index + 1].text.chars().count();
+        let next_boxes = std::mem::take(&mut lines[index + 1].char_boxes);
+        char_boxes.extend(next_boxes);
+        char_boxes.resize(previous_len + next_len, Rect::ZERO);
+        lines[index].char_boxes = char_boxes;
+        let mut object_rects = std::mem::take(&mut lines[index].object_rects);
+        object_rects.extend(lines[index + 1].object_rects.iter().copied());
+        lines[index].object_rects = object_rects;
+        lines.remove(index + 1);
+        // Keep scanning from the same line: a word may be hyphenated more
+        // than once across consecutive lines.
     }
 }
 
@@ -1344,8 +1390,20 @@ fn finish_line(
                     char_boxes.push(Rect::ZERO);
                     pending_space = false;
                 }
-                text.push(*ch);
-                char_boxes.push(glyph_box);
+                // pdfium's AddCharInfo expands the Latin ligature range into
+                // kPiece characters, each keeping the ligature's box.
+                match ligature_expansion(*ch) {
+                    Some(expansion) => {
+                        for piece in expansion.chars() {
+                            text.push(piece);
+                            char_boxes.push(glyph_box);
+                        }
+                    }
+                    None => {
+                        text.push(*ch);
+                        char_boxes.push(glyph_box);
+                    }
+                }
             }
             if let Some(last) = object_rects.last_mut() {
                 *last = last.union(glyph_box);
@@ -1800,20 +1858,43 @@ mod tests {
     }
 
     #[test]
-    fn a_soft_hyphen_joins_the_next_line() {
+    fn a_soft_hyphen_joins_the_next_line_with_the_pdfium_marker() {
         let mut lines = vec![
             TextLine {
                 text: "PDF-".to_string(),
+                char_boxes: vec![Rect::ZERO; 4],
                 ..TextLine::default()
             },
             TextLine {
                 text: "creation".to_string(),
+                char_boxes: vec![Rect::ZERO; 8],
                 ..TextLine::default()
             },
         ];
         join_hyphenated_lines(&mut lines);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "PDFcreation");
+        assert_eq!(lines[0].text, "PDF\u{2}creation");
+        // One box per character, with the marker in the hyphen's slot.
+        assert_eq!(lines[0].char_boxes.len(), 12);
+    }
+
+    #[test]
+    fn latin_ligatures_expand_into_pieces() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = vec![
+            glyph('\u{fb01}', 10 * m, 100 * m, 12),
+            glyph('x', 17 * m, 100 * m, 12),
+        ];
+        glyphs[0].text_object = 1;
+        glyphs[0].advance = Point::new(7 * m, 0);
+        glyphs[1].text_object = 1;
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "fix");
+        // Each piece keeps the ligature's box.
+        assert_eq!(text.lines[0].char_boxes.len(), 3);
     }
 
     #[test]
