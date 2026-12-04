@@ -60,15 +60,15 @@ pub struct TextChunk {
     pub transform: [Coord; 6],
 }
 
-/// One line while runs are being collected.  Keeping `(run, bbox)` avoids
-/// recomputing every box on each insertion.
+/// One line while runs are being collected.  Entries carry the run index,
+/// its box, and whether a generated space precedes the run — the space was
+/// decided while processing (pdfium appends it to the temp buffer then), so
+/// text assembly does not re-derive adjacency from line order.
 struct PendingLine {
-    runs: Vec<(usize, Rect)>,
-    orientation: i32,
-    /// A suppressed row break keeps this line in paint order.
-    paint_order: bool,
-    /// Run positions where a paint-order append starts a new show unit.
-    paint_breaks: Vec<u32>,
+    runs: Vec<(usize, Rect, bool)>,
+    /// Accumulated line rect: pdfium's `curline_rect_`, reset on a line
+    /// break and unioned with every object that joins the line.
+    line_rect: Rect,
 }
 
 impl LayoutPage {
@@ -746,259 +746,509 @@ fn object_writing_mode(
     }
 }
 
+/// Object collection and line processing, porting pdfium's two halves:
+///
+/// 1. `ProcessTextObject` collects text objects into a batch, flushing the
+///    batch when an object's display-space y jumps more than twice the
+///    transformed endpoint-glyph-width threshold; objects inside a batch are
+///    inserted by increasing x (pdfium scans its collected objects backwards).
+/// 2. `ProcessTransformedTextObjects` processes each batch in that sorted
+///    order: `ProcessInsertObject` decides between a generated space, a line
+///    break, and nothing against the previously *processed* object.
+///
+/// All decisions happen against text objects — show operators.  Our runs split
+/// at TJ adjustments, so one unit covers every run of a show id.
 fn order_runs(
     runs: &[TextRun],
     table: &crate::GlyphTable<'_>,
     page_mode: WritingMode,
 ) -> Vec<PendingLine> {
-    let run_boxes: Vec<Rect> = runs.iter().map(|run| run_bbox(run, table)).collect();
-    // pdfium's line decisions use `CPDF_TextObject::GetRect()`, the ink box;
-    // `run_boxes` stays the looser box used for output geometry.
-    let ink_boxes: Vec<Rect> = runs.iter().map(|run| run_ink_rect(run, table)).collect();
-    let mut lines: Vec<PendingLine> = Vec::new();
-    let mut current: Option<PendingLine> = None;
-
+    let mut units: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
-    // pdfium falls back to the previous object's mode when this object has no
-    // measurable direction.
-    let mut previous_mode = page_mode;
     while start < runs.len() {
-        // pdfium's line decisions compare CPDF_TextObjects, which are show
-        // operators: all segments of one `TJ` array stay on one line even when
-        // a TJ adjustment moves the pen.  Our runs split at those adjustments,
-        // so make the same decision for the whole run of one show id.
         let show = runs[start].show_object;
         let mut end = start + 1;
         while end < runs.len() && runs[end].show_object == show {
             end += 1;
         }
-        let unit = &runs[start..end];
-        let first = &unit[0];
-        let mode = match object_writing_mode(unit, table, page_mode) {
-            WritingMode::Unknown => previous_mode,
-            mode => mode,
-        };
-        previous_mode = mode;
+        units.push((start, end));
+        start = end;
+    }
 
-        match &mut current {
-            None => {
-                current = Some(PendingLine {
-                    runs: (start..end)
-                        .map(|index| (index, run_boxes[index]))
-                        .collect(),
-                    orientation: first.orientation,
-                    paint_order: false,
-                    paint_breaks: Vec::new(),
-                });
+    // pdfium's line decisions use `CPDF_TextObject::GetRect()`, the ink box;
+    // `run_boxes` stays the looser box used for output geometry.
+    let run_boxes: Vec<Rect> = runs.iter().map(|run| run_bbox(run, table)).collect();
+    let unit_boxes: Vec<Rect> = units
+        .iter()
+        .map(|&(start, end)| unit_ink_boxes(&runs[start..end], table))
+        .collect();
+
+    // Phase 1 — collection (`ProcessTextObject`).
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut batch: Vec<usize> = Vec::new();
+    for (unit, &(start, _)) in units.iter().enumerate() {
+        let first = &runs[start];
+        if let Some(&previous) = batch.last() {
+            let previous_unit = units[previous];
+            let previous_first = &runs[previous_unit.0];
+            let previous_last = &runs[previous_unit.1 - 1];
+            if batch_row_jump(first, previous_first, previous_last, table) {
+                batches.push(std::mem::take(&mut batch));
             }
-            Some(line) => {
-                // pdfium decides a vertical break against the previous object
-                // in x/y reading order and the accumulated line rect, not the
-                // last painted object.
-                let vertical_position = (mode == WritingMode::Vertical)
-                    .then(|| insertion_position(first, &line.runs, runs));
-                let last_index = vertical_position
-                    .and_then(|position| position.checked_sub(1))
-                    .map_or_else(
-                        || line.runs.last().expect("line is never empty").0,
-                        |position| line.runs[position].0,
+        }
+        let x = object_position(first, table).x;
+        let position = batch
+            .iter()
+            .rposition(|&previous| object_position(&runs[units[previous].0], table).x <= x)
+            .map_or(0, |position| position + 1);
+        batch.insert(position, unit);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+
+    // Phase 2 — processing (`ProcessTransformedTextObjects`).  Decisions run
+    // against the previously processed object, which within a batch is its
+    // x-predecessor and across batches is the previous batch's last object.
+    let mut lines: Vec<PendingLine> = Vec::new();
+    let mut line: Option<PendingLine> = None;
+    for batch in &batches {
+        let front = batch[0];
+        let back = batch[batch.len() - 1];
+        for &unit in batch {
+            let (start, end) = units[unit];
+            let box_ = unit_boxes[unit];
+            // A zero-width object is dropped unless it draws only spaces and
+            // sits mid-batch: a space has no ink but separates words.
+            let only_spaces = runs[start..end]
+                .iter()
+                .all(|run| run.text.chars().all(char::is_whitespace));
+            if box_.width().abs() < SIZE_EPSILON && (!only_spaces || unit == front || unit == back)
+            {
+                continue;
+            }
+            match &mut line {
+                None => {
+                    line = Some(new_line(&run_boxes, start, end, box_));
+                }
+                Some(current) => {
+                    let previous = last_unit_range(current, runs);
+                    let decision = insert_decision(
+                        &runs[start..end],
+                        &runs[previous.0..previous.1],
+                        current.line_rect,
+                        table,
+                        page_mode,
                     );
-                let last = &runs[last_index];
-                let line_bbox = line
-                    .runs
-                    .iter()
-                    .map(|&(index, _)| ink_boxes[index])
-                    .reduce(Rect::union)
-                    .unwrap_or(ink_boxes[last_index]);
-                let first_width = first_glyph_width(first, table);
-                let last_width = last_glyph_width(last, table);
-                let normal = table.style(last.glyph_at(0)).text_normal();
-                let decision = line_decision(
-                    first,
-                    last,
-                    first_width,
-                    last_width,
-                    ink_boxes[start],
-                    ink_boxes[last_index],
-                    line_bbox,
-                    mode,
-                    normal,
-                );
-                if decision == LineDecision::NewLine {
-                    lines.push(current.take().expect("checked above"));
-                    current = Some(PendingLine {
-                        runs: (start..end)
-                            .map(|index| (index, run_boxes[index]))
-                            .collect(),
-                        orientation: first.orientation,
-                        paint_order: false,
-                        paint_breaks: Vec::new(),
-                    });
-                } else if line.paint_order || decision == LineDecision::PaintOrder {
-                    line.paint_order = true;
-                    if first.origin.x < last.origin.x {
-                        line.paint_breaks.push(line.runs.len() as u32);
-                    }
-                    line.runs
-                        .extend((start..end).map(|index| (index, run_boxes[index])));
-                } else {
-                    for (offset, run) in unit.iter().enumerate() {
-                        let position = insertion_position(run, &line.runs, runs);
-                        line.runs
-                            .insert(position, (start + offset, run_boxes[start + offset]));
+                    match decision {
+                        GenerateChar::LineBreak => {
+                            let finished =
+                                std::mem::replace(current, new_line(&run_boxes, start, end, box_));
+                            lines.push(finished);
+                        }
+                        other => {
+                            let space = other == GenerateChar::Space;
+                            for (index, &run_box) in
+                                run_boxes.iter().enumerate().take(end).skip(start)
+                            {
+                                current.runs.push((index, run_box, space && index == start));
+                            }
+                            current.line_rect = current.line_rect.union(box_);
+                        }
                     }
                 }
             }
         }
-        start = end;
     }
-    if let Some(line) = current {
+    if let Some(line) = line {
         lines.push(line);
     }
     lines
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LineDecision {
-    /// Same visual row: sort by x.
-    SameRow,
-    /// A row was flushed, but the new object stays inside the previous
-    /// object's font band.  pdfium suppresses the line break and appends in
-    /// paint order, so the row is not x-sorted.
-    PaintOrder,
-    NewLine,
+fn new_line(run_boxes: &[Rect], start: usize, end: usize, line_rect: Rect) -> PendingLine {
+    PendingLine {
+        runs: (start..end)
+            .map(|index| (index, run_boxes[index], false))
+            .collect(),
+        line_rect,
+    }
 }
 
-/// pdfium's two-level line model:
-///
-/// 1. `ProcessTextObject` flushes a row when the baseline jump exceeds
-///    `max(last_char_width, first_char_width) / 2` (its `threshold * 2`).
-/// 2. `ProcessInsertObject` can still suppress the line break when the new
-///    object's position lies inside the previous object's font-metric band.
-///
-/// The first case sorts objects by x; the second keeps paint order; a jump
-/// beyond the band starts a new line.
-fn line_decision(
-    run: &TextRun,
-    last: &TextRun,
-    first_width: Coord,
-    last_width: Coord,
-    run_box: Rect,
-    last_box: Rect,
-    line_box: Rect,
-    mode: WritingMode,
-    normal: (f64, f64),
-) -> LineDecision {
-    if mode == WritingMode::Vertical {
-        // pdfium `EndVerticalLine`: a column ends when the new object no
-        // longer overlaps the current line's accumulated rect horizontally.
-        // Rects narrower than a tenth of the font size do not trigger it.
-        if run_box.width().abs() <= run.font_size.abs() / 10
-            || last_box.width().abs() <= last.font_size.abs() / 10
-        {
-            return LineDecision::SameRow;
-        }
-        let left = run_box.left.max(line_box.left);
-        let right = run_box.right.min(line_box.right);
-        return if right <= left {
-            LineDecision::NewLine
-        } else {
-            LineDecision::SameRow
-        };
+/// `GenerateCharacter`: what pdfium inserts between two text objects
+/// (cpdf_textpage.h:157-162).  The hyphen variant never reaches the line
+/// decision here — `join_hyphenated_lines` reproduces its stream effect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GenerateChar {
+    None,
+    Space,
+    LineBreak,
+}
+
+/// `kSizeEpsilon`: objects narrower than this carry no ink
+/// (cpdf_textpage.cpp:43).
+const SIZE_EPSILON: Coord = 10_000;
+
+fn unit_ink_boxes(unit: &[TextRun], table: &crate::GlyphTable<'_>) -> Rect {
+    unit.iter()
+        .map(|run| run_ink_rect(run, table))
+        .reduce(Rect::union)
+        .unwrap_or(Rect::ZERO)
+}
+
+/// pdfium's object position (`CPDF_TextObject::GetPos`, the text matrix
+/// translation).  Our glyph origins include the text rise and, for vertical
+/// fonts, the `Item::origin_` shift, both of which pdfium's position excludes.
+fn object_position(run: &TextRun, table: &crate::GlyphTable<'_>) -> Point {
+    let glyph = run.glyph_at(0);
+    let shift = if glyph < table.len() {
+        table.shift(glyph)
+    } else {
+        Point::ZERO
+    };
+    Point::new(run.origin.x - shift.x, run.origin.y - shift.y - run.rise)
+}
+
+/// Range of the last appended show-unit in a pending line: runs are appended
+/// per unit contiguously, so scan back over the trailing same-show block.
+fn last_unit_range(line: &PendingLine, runs: &[TextRun]) -> (usize, usize) {
+    let last = line.runs.last().expect("line is never empty").0;
+    let show = runs[last].show_object;
+    let mut start = last;
+    while start > 0 && runs[start - 1].show_object == show {
+        start -= 1;
     }
+    (start, last + 1)
+}
+
+/// `ProcessTextObject`'s batch flush: the display-space y jump between the
+/// new object's position and the batch's last object, against twice the
+/// transformed endpoint-glyph-width threshold.
+fn batch_row_jump(
+    this: &TextRun,
+    previous_object: &TextRun,
+    previous_last: &TextRun,
+    table: &crate::GlyphTable<'_>,
+) -> bool {
+    let previous_glyph = previous_last.glyph_at(previous_last.glyph_count().saturating_sub(1));
+    let previous_width = transformed_glyph_width(previous_glyph, table);
+    let this_width = transformed_glyph_width(this.glyph_at(0), table);
+    let threshold = previous_width.max(this_width) / 4.0;
+    let delta = (object_position(this, table).y - object_position(previous_object, table).y) as f64;
+    delta.abs() > threshold * 2.0
+}
+
+/// Glyph advance length in page space — the display-space endpoint width
+/// pdfium's `ProcessTextObject` threshold is built from.
+fn transformed_glyph_width(glyph: usize, table: &crate::GlyphTable<'_>) -> f64 {
+    if glyph >= table.len() {
+        return 0.0;
+    }
+    let advance = table.advance(glyph);
+    (advance.x as f64).hypot(advance.y as f64)
+}
+
+/// `ProcessInsertObject`: what pdfium inserts between the previously
+/// processed object and this one.
+fn insert_decision(
+    unit: &[TextRun],
+    previous: &[TextRun],
+    curline_rect: Rect,
+    table: &crate::GlyphTable<'_>,
+    page_mode: WritingMode,
+) -> GenerateChar {
+    let this_rect = unit_ink_boxes(unit, table);
+    let prev_rect = unit_ink_boxes(previous, table);
+    let mut mode = object_writing_mode(unit, table, page_mode);
     if mode == WritingMode::Unknown {
-        // Neither `EndHorizontalLine` nor `EndVerticalLine` runs; pdfium only
-        // adds spaces and leaves the object in the page-order list.
-        return LineDecision::SameRow;
+        mode = object_writing_mode(previous, table, page_mode);
     }
-    // A horizontal line also ends when the two text-object rects no longer
-    // overlap vertically (`EndHorizontalLine`, cpdf_textpage.cpp:251-260).
-    // This is checked before the baseline thresholds, so a tall glyph on the
-    // previous object ends the line even when the jump is inside the 3T
-    // window.  Rects shorter than 4.5 points are ignored there.
-    let last_top = last.origin.y + last.band_top;
-    let last_bottom = last.origin.y + last.band_bottom;
-    let run_top = run.origin.y + run.band_top;
-    let run_bottom = run.origin.y + run.band_bottom;
-    let last_height = (last_top - last_bottom).abs();
-    let run_height = (run_top - run_bottom).abs();
-    if last_height > 4_500 && run_height > 4_500 {
-        let top = run_top.min(last_top);
-        let bottom = run_bottom.max(last_bottom);
-        if bottom >= top {
-            return LineDecision::NewLine;
+    match mode {
+        WritingMode::Horizontal => {
+            if end_horizontal_line(this_rect, prev_rect) {
+                return GenerateChar::LineBreak;
+            }
+        }
+        WritingMode::Vertical => {
+            let this = &unit[0];
+            let prev = &previous[0];
+            if end_vertical_line(
+                this_rect,
+                prev_rect,
+                curline_rect,
+                raw_font_size(this),
+                raw_font_size(prev),
+            ) {
+                return GenerateChar::LineBreak;
+            }
+        }
+        WritingMode::Unknown => {}
+    }
+    let geometry = LocalGeometry::new(unit, previous, table);
+    if mode == WritingMode::Horizontal {
+        // The mid-line newline heuristic (cpdf_textpage.cpp:1456-1479): a
+        // tall empty rect on the previous object, or a perpendicular offset
+        // beyond the +2T/-3T window with a real vertical component.  A raised
+        // object whose *position* (rise excluded) still sits inside the
+        // previous rect's y-band stays on the line — superscripts drawn via
+        // Td offsets keep their line this way.
+        let rect_height = prev_rect.height();
+        let mut is_newline = (prev_rect.is_empty() && rect_height > 5_000_000)
+            || ((geometry.pos.1 > geometry.threshold * 2.0
+                || geometry.pos.1 < geometry.threshold * -3.0)
+                && (geometry.pos.1.abs() >= 1_000_000.0
+                    || geometry.pos.1.abs() > geometry.pos.0.abs()));
+        if is_newline {
+            // The same-row correction: more than one item on the previous
+            // object, reading left-to-right, and either position contained
+            // in the other object's y-band.
+            let prev_glyphs: usize = previous.iter().map(TextRun::glyph_count).sum();
+            let prev_first_origin = table.origin(previous[0].glyph_at(0));
+            let prev_last = previous.last().expect("unit is never empty");
+            let prev_last_glyph = prev_last.glyph_at(prev_last.glyph_count().saturating_sub(1));
+            let prev_last_origin = table.origin(prev_last_glyph);
+            if prev_glyphs > 1 && prev_last_origin.x > prev_first_origin.x {
+                let this_pos = object_position(&unit[0], table);
+                let prev_pos = object_position(&previous[0], table);
+                let within = |y: Coord, rect: Rect| y >= rect.bottom && y <= rect.top;
+                if within(this_pos.y, prev_rect) || within(prev_pos.y, this_rect) {
+                    is_newline = false;
+                }
+            }
+        }
+        if is_newline {
+            return GenerateChar::LineBreak;
         }
     }
-    // pdfium compares the new object's position in the previous object's
-    // text matrix, so a rotated text matrix turns a page-x offset into the
-    // baseline jump.  Project on the text-space y axis instead of page y.
-    let delta = ((run.origin.x - last.origin.x) as f64 * normal.0
-        + (run.origin.y - last.origin.y) as f64 * normal.1) as Coord;
-    let gap = delta.abs();
-    let row_threshold = first_width.max(last_width) / 2;
-    if gap <= row_threshold.max(1_000) {
-        return LineDecision::SameRow;
+    // A literal space at either joint already carries the break.
+    if first_char_is_space(unit) || last_char_is_space(previous) {
+        return GenerateChar::None;
     }
-    // A line break is considered above +2T or below -3T, T = row_threshold/2.
-    // The asymmetric window is pdfium's ProcessInsertObject condition.
-    let t = row_threshold.max(1_000) / 2;
-    let newline_candidate = if delta > 0 { true } else { gap >= 3 * t };
-    if !newline_candidate {
-        return LineDecision::PaintOrder;
+    if geometry.generate_space() {
+        GenerateChar::Space
+    } else {
+        GenerateChar::None
     }
-    // Suppress the break when either text-object rect contains the other
-    // object's position: re.Contains(this_pos) or re2.Contains(prev_pos).
-    let prev_contains = run.origin.y >= last_bottom && run.origin.y <= last_top;
-    let this_contains = last.origin.y >= run_bottom && last.origin.y <= run_top;
-    if last.glyph_count() > 1
-        && last.dir == crate::TextDirection::Ltr
-        && (prev_contains || this_contains)
+}
+
+/// `EndHorizontalLine`: either box shorter than 4.5 points never breaks;
+/// otherwise a break happens when the two object rects stop overlapping
+/// vertically (cpdf_textpage.cpp:251-260).
+fn end_horizontal_line(this_rect: Rect, prev_rect: Rect) -> bool {
+    if this_rect.height().abs() <= 4_500_000 || prev_rect.height().abs() <= 4_500_000 {
+        return false;
+    }
+    let top = this_rect.top.min(prev_rect.top);
+    let bottom = this_rect.bottom.max(prev_rect.bottom);
+    bottom >= top
+}
+
+/// `EndVerticalLine`: a column ends when the new object stops overlapping
+/// the accumulated line rect horizontally; rects narrower than a tenth of the
+/// font size never trigger it (cpdf_textpage.cpp:262-275).
+fn end_vertical_line(
+    this_rect: Rect,
+    prev_rect: Rect,
+    curline_rect: Rect,
+    this_size: f64,
+    prev_size: f64,
+) -> bool {
+    if (this_rect.width().abs() as f64) <= this_size / 10.0
+        || (prev_rect.width().abs() as f64) <= prev_size / 10.0
     {
-        LineDecision::PaintOrder
+        return false;
+    }
+    let left = this_rect.left.max(curline_rect.left);
+    let right = this_rect.right.min(curline_rect.right);
+    right <= left
+}
+
+fn first_char_is_space(unit: &[TextRun]) -> bool {
+    unit[0].text.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn last_char_is_space(unit: &[TextRun]) -> bool {
+    unit[unit.len() - 1]
+        .text
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace)
+}
+
+/// pdfium's `GetFontSize`: the raw `Tf` size, not the effective size with the
+/// text matrix scale folded in.
+fn raw_font_size(run: &TextRun) -> f64 {
+    let tfs = run.tfs.abs() as f64;
+    if tfs > 0.0 {
+        tfs
     } else {
-        LineDecision::NewLine
+        run.font_size.abs() as f64
     }
 }
 
-/// Advance of the first/last glyph, matching pdfium's `GetItemInfo(0)` and
-/// `GetItemInfo(nItems - 1)` when it computes the row threshold.
-fn first_glyph_width(run: &TextRun, table: &crate::GlyphTable<'_>) -> Coord {
-    glyph_width(run.glyph_at(0), run.vertical, table)
+/// Positions and widths in the previous object's text frame — pdfium's
+/// `pos` / `last_pos` / endpoint widths in `ProcessInsertObject`.
+///
+/// The frame is the text matrix with the font size divided out, so a rotated
+/// matrix maps positions into the rotated axis and `pos.y` measures the true
+/// perpendicular offset.  Distances stay in micro-points.
+struct LocalGeometry {
+    /// This object's position in the previous frame.
+    pos: (f64, f64),
+    /// Previous object's last glyph origin x in the same frame.
+    last_pos: f64,
+    /// Endpoint glyph advances: font units and page points.
+    n_last_width: f64,
+    n_this_width: f64,
+    last_width: f64,
+    this_width: f64,
+    /// `max(last_width, this_width) / 4`, inverse-scaled when this font is
+    /// the bigger one (pdfium's row window).
+    threshold: f64,
+    prev_fs: f64,
+    this_fs: f64,
+    this_scale: f64,
+    prev_scale: f64,
 }
 
-fn last_glyph_width(run: &TextRun, table: &crate::GlyphTable<'_>) -> Coord {
-    glyph_width(
-        run.glyph_at(run.glyph_count().saturating_sub(1)),
-        run.vertical,
-        table,
-    )
-}
-
-fn glyph_width(index: usize, vertical: bool, table: &crate::GlyphTable<'_>) -> Coord {
-    if index >= table.len() {
-        return 1_000;
+impl LocalGeometry {
+    fn new(unit: &[TextRun], previous: &[TextRun], table: &crate::GlyphTable<'_>) -> Self {
+        let prev = &previous[0];
+        let prev_last_run = previous.last().expect("unit is never empty");
+        let this = &unit[0];
+        let prev_style = table.style(prev.glyph_at(0));
+        let this_style = table.style(this.glyph_at(0));
+        // pdfium's `GetFontSize` is the raw `Tf` size: our run carries the
+        // text-state size in `tfs` and the effective size (text matrix scale
+        // folded in) in `font_size`/`size_h`.
+        let prev_fs = raw_font_size(prev);
+        let this_fs = raw_font_size(this);
+        // The text matrix with the font size divided out: its column length
+        // is the extra scale a caller applied on top of the font size.
+        let prev_scale = if prev_fs > 0.0 {
+            prev_style.size_h() / prev_fs
+        } else {
+            1.0
+        };
+        let this_scale = if this_fs > 0.0 {
+            this_style.size_h() / this_fs
+        } else {
+            1.0
+        };
+        let axis = prev_style.text_axis();
+        let normal = prev_style.text_normal();
+        let prev_pos = object_position(prev, table);
+        let this_pos = object_position(this, table);
+        let dx = (this_pos.x - prev_pos.x) as f64;
+        let dy = (this_pos.y - prev_pos.y) as f64;
+        let pos = (
+            (dx * axis.0 + dy * axis.1) / prev_scale,
+            (dx * normal.0 + dy * normal.1) / prev_scale,
+        );
+        // The last item keeps its vertical-metrics shift: pdfium's `last_pos`
+        // is the item origin in the previous object's text space, while `pos`
+        // is the new object's unshifted position.
+        let last_glyph = prev_last_run.glyph_at(prev_last_run.glyph_count().saturating_sub(1));
+        let last_origin = table.origin(last_glyph);
+        let lx = (last_origin.x - prev_pos.x) as f64;
+        let ly = (last_origin.y - prev_pos.y) as f64;
+        let last_pos = (lx * axis.0 + ly * axis.1) / prev_scale;
+        let prev_advance = table.advance(last_glyph);
+        let this_advance = table.advance(this.glyph_at(0));
+        // Widths stay in each object's own text space, as pdfium's
+        // `GetCharWidth * GetFontSize / 1000` does: the caller's matrix
+        // scale is divided out per object, not borrowed from the previous
+        // one.  A vertical glyph's advance is the vertical width, which is
+        // the same `W2/1000` scale and equal in the common full-width case.
+        let width = |advance: (Coord, Coord), vertical: bool, scale: f64| -> f64 {
+            let page = if vertical {
+                (advance.0 as f64).hypot(advance.1 as f64)
+            } else {
+                (advance.0 as f64 * axis.0 + advance.1 as f64 * axis.1).abs()
+            };
+            if scale > 0.0 {
+                page / scale
+            } else {
+                page
+            }
+        };
+        let last_width = width(
+            (prev_advance.x, prev_advance.y),
+            prev_style.vertical,
+            prev_scale,
+        );
+        let this_width = width(
+            (this_advance.x, this_advance.y),
+            this_style.vertical,
+            this_scale,
+        );
+        // Font-unit widths, as pdfium's `GetCharWidth` returns them.
+        let n_last_width = if prev_fs > 0.0 {
+            last_width * 1000.0 / prev_fs
+        } else {
+            0.0
+        };
+        let n_this_width = if this_fs > 0.0 {
+            this_width * 1000.0 / this_fs
+        } else {
+            0.0
+        };
+        let mut threshold = last_width.max(this_width) / 4.0;
+        if last_width < this_width {
+            // `prev_matrix_inverse.TransformDistance`: one page unit in the
+            // previous object's unscaled text space.
+            threshold /= prev_scale;
+        }
+        Self {
+            pos,
+            last_pos,
+            n_last_width,
+            n_this_width,
+            last_width,
+            this_width,
+            threshold,
+            prev_fs,
+            this_fs,
+            this_scale,
+            prev_scale,
+        }
     }
-    let advance = table.advance(index);
-    if vertical {
-        // pdfium's GetCharWidth is the horizontal width; for a vertical glyph
-        // the advance magnitude is the matching W2 scalar and does not depend
-        // on how the text matrix rotates it in page space.
-        advance.x.abs().max(advance.y.abs()).max(1_000)
-    } else {
-        advance.x.abs().max(1_000)
-    }
-}
 
-/// pdfium inserts text objects into the current line by increasing x (it
-/// walks the collected objects backwards and inserts before the first one
-/// whose x is greater).  Vertical lines advance by decreasing y.
-fn insertion_position(run: &TextRun, line: &[(usize, Rect)], runs: &[TextRun]) -> usize {
-    // pdfium's pre-pass inserts every text object into its y-row by x,
-    // regardless of writing mode; a vertical column therefore keeps paint
-    // order when the objects share an x.
-    line.iter()
-        .position(|(index, _)| runs[*index].origin.x > run.origin.x)
-        .unwrap_or(line.len())
+    /// `GenerateSpace` (cpdf_textpage.cpp:231-249) with the threshold
+    /// construction from `ProcessInsertObject` (1494-1516).
+    fn generate_space(&self) -> bool {
+        if self.prev_fs <= 0.0 || self.this_fs <= 0.0 {
+            return false;
+        }
+        let mut threshold = self.n_last_width.max(self.n_this_width);
+        threshold = normalize_space_threshold(threshold);
+        if self.n_last_width >= self.n_this_width {
+            threshold *= self.prev_fs;
+        } else {
+            threshold *= self.this_fs;
+            threshold = threshold * self.this_scale / self.prev_scale;
+        }
+        threshold /= 1000.0;
+        // pdfium's historical endpoint tweak (cpdf_textpage.cpp:1513-1516).
+        if (threshold < 1.4881 && threshold > 1.4879)
+            || (threshold < 1.39001 && threshold > 1.38999)
+        {
+            threshold *= 1.5;
+        }
+        let pos_x = self.pos.0;
+        if (self.last_pos + self.last_width - pos_x).abs() <= threshold {
+            return false;
+        }
+        let threshold_pos = threshold + self.last_width;
+        let difference = pos_x - self.last_pos;
+        if difference.abs() > threshold_pos {
+            return true;
+        }
+        if pos_x < 0.0 && -threshold_pos > difference {
+            return true;
+        }
+        difference > self.this_width + self.last_width
+    }
 }
 
 /// pdfium treats a line break at a hyphen as a soft hyphen: the hyphen is
@@ -1029,113 +1279,6 @@ fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
         }
         index += 1;
     }
-}
-
-/// pdfium's `GenerateSpace` between two text objects, in the previous text
-/// object's coordinate frame.  `CPDF_TextPage::ProcessInsertObject` compares
-/// the gap against a threshold derived from the endpoint glyph widths; the
-/// same rule decides whether a word space enters the text page.
-fn gap_wants_space(previous: &TextRun, run: &TextRun, table: &crate::GlyphTable<'_>) -> bool {
-    if previous.glyph_count() == 0 || run.glyph_count() == 0 {
-        return false;
-    }
-    // `ProcessInsertObject` returns kNone when the current char or the last
-    // character of the previous object is a space; the literal space is
-    // already in the text stream.
-    if previous
-        .text
-        .chars()
-        .next_back()
-        .is_some_and(char::is_whitespace)
-        || run.text.chars().next().is_some_and(char::is_whitespace)
-    {
-        return false;
-    }
-    let previous_last = previous.glyph_at(previous.glyph_count() - 1);
-    let run_first = run.glyph_at(0);
-    let previous_style = table.style(previous_last);
-    let run_style = table.style(run_first);
-    let previous_size = previous.font_size.abs() as f64;
-    let run_size = run.font_size.abs() as f64;
-    if previous_size <= 0.0 || run_size <= 0.0 {
-        return false;
-    }
-    let previous_scale = previous_style.size_h() / previous_size;
-    let run_scale = run_style.size_h() / run_size;
-    if !previous_scale.is_finite()
-        || previous_scale <= 0.0
-        || !run_scale.is_finite()
-        || run_scale <= 0.0
-    {
-        return false;
-    }
-    // The text-object axis maps text-space x to page space.  pdfium's `pos` is
-    // the new object's position in the previous object's text matrix, measured
-    // from the object position rather than the first item's shifted glyph
-    // origin (vertical metrics offset every item by `Item::origin_`).
-    let axis = previous_style.text_axis();
-    let project =
-        |x: i64, y: i64| -> f64 { (x as f64 * axis.0 + y as f64 * axis.1) / previous_scale };
-    let object_origin = |index: usize| {
-        let origin = table.origin(index);
-        let shift = table.shift(index);
-        (origin.x - shift.x, origin.y - shift.y)
-    };
-    let previous_object = object_origin(previous.glyph_at(0));
-    let run_object = object_origin(run_first);
-    let pos_x = project(
-        run_object.0 - previous_object.0,
-        run_object.1 - previous_object.1,
-    );
-    // The last item keeps its vertical-metrics shift: pdfium's `last_pos` is
-    // the item origin in the previous object's text space, while `pos` is the
-    // new object's unshifted position.
-    let last_origin = table.origin(previous_last);
-    let last_pos = project(
-        last_origin.x - previous_object.0,
-        last_origin.y - previous_object.1,
-    );
-    let last_advance = table.advance(previous_last);
-    let run_advance = table.advance(run_first);
-    // pdfium's `GenerateSpace` uses the horizontal char width for both
-    // writing modes; a vertical glyph's advance is the vertical width, which
-    // is the same `W2/1000` scale and equal in the common full-width case.
-    let width = |advance: (Coord, Coord), vertical: bool| -> f64 {
-        if vertical {
-            (advance.0 as f64).hypot(advance.1 as f64) / previous_scale
-        } else {
-            project(advance.0, advance.1).abs()
-        }
-    };
-    let last_width = width((last_advance.x, last_advance.y), previous_style.vertical);
-    let this_width = width((run_advance.x, run_advance.y), run_style.vertical);
-    // Font-unit widths, as pdfium's `GetCharWidth` returns them.
-    let n_last_width = last_width * 1000.0 / previous_size;
-    let n_this_width = this_width * 1000.0 / previous_size;
-    let mut threshold = normalize_space_threshold(n_last_width.max(n_this_width));
-    if n_last_width >= n_this_width {
-        threshold *= previous_size;
-    } else {
-        threshold *= run_size;
-        threshold = threshold * run_scale / previous_scale;
-    }
-    threshold /= 1000.0;
-    // pdfium's historical endpoint tweak (cpdf_textpage.cpp:1513-1516).
-    if (threshold < 1.4881 && threshold > 1.4879) || (threshold < 1.39001 && threshold > 1.38999) {
-        threshold *= 1.5;
-    }
-    if (last_pos + last_width - pos_x).abs() <= threshold {
-        return false;
-    }
-    let threshold_pos = threshold + last_width;
-    let pos_difference = pos_x - last_pos;
-    if pos_difference.abs() > threshold_pos {
-        return true;
-    }
-    if pos_x < 0.0 && -threshold_pos > pos_difference {
-        return true;
-    }
-    pos_difference > this_width + last_width
 }
 
 fn normalize_space_threshold(width: f64) -> f64 {
@@ -1169,15 +1312,10 @@ fn finish_line(
     let first_mcid = runs[line.runs[0].0].mcid;
     let mut mcid_shared = true;
 
-    for (position, &(index, run_box)) in line.runs.iter().enumerate() {
+    for &(index, run_box, space_before) in &line.runs {
         let run = &runs[index];
-        if position > 0 {
-            let previous = &runs[line.runs[position - 1].0];
-            if (previous.show_object != run.show_object && gap_wants_space(previous, run, table))
-                || line.paint_breaks.binary_search(&(position as u32)).is_ok()
-            {
-                pending_space = !text.is_empty();
-            }
+        if space_before {
+            pending_space = !text.is_empty();
         }
         bbox = bbox.union(run_box);
         if run.mcid != first_mcid {
@@ -1220,7 +1358,7 @@ fn finish_line(
         text,
         bbox,
         baseline: axis_baseline(first.origin, axis),
-        orientation: line.orientation,
+        orientation: first.orientation,
         mcid: if mcid_shared { first_mcid } else { None },
         transform: None,
         font: None,
@@ -1358,6 +1496,34 @@ mod tests {
         assert_eq!(text.lines.len(), 2);
         assert_eq!(text.lines[0].text, "B");
         assert_eq!(text.lines[1].text, "A");
+    }
+
+    #[test]
+    fn scaled_text_matrix_measures_the_jump_in_text_space() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        // A short marker set with a 1pt Tf and a 4x text matrix, followed by
+        // an 8x body line 2pt lower.  pdfium compares the jump in the
+        // previous object's text space, so the 4x/8x matrix scales are
+        // divided out before the -3T window; using the effective font sizes
+        // instead would leave the jump inside it and merge the lines.
+        let mut marker = glyph('a', 200 * m, 508 * m, 1);
+        marker.trm = [4 * m, 0, 0, 4 * m];
+        marker.font_size = 4 * m;
+        marker.tfs = m;
+        marker.advance = Point::new(2 * m, 0);
+        marker.text_object = 1;
+        let mut body = glyph('B', 200 * m, 506 * m, 1);
+        body.trm = [8 * m, 0, 0, 8 * m];
+        body.font_size = 8 * m;
+        body.tfs = m;
+        body.advance = Point::new(4 * m, 0);
+        body.text_object = 2;
+        page.set_glyphs(vec![marker, body]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 2);
+        assert_eq!(text.lines[0].text, "a");
+        assert_eq!(text.lines[1].text, "B");
     }
 
     fn row_of(text: [char; 4], x: i64, y: i64, size: i64, object: u32) -> Vec<Glyph> {
