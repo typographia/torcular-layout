@@ -1327,6 +1327,96 @@ fn join_hyphenated_lines(lines: &mut Vec<TextLine>) {
     }
 }
 
+/// `CFX_BidiChar::Direction` from a Unicode bidi class
+/// (fx_bidi.cpp:18-49).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BidiDirection {
+    Left,
+    LeftWeak,
+    Right,
+    Neutral,
+}
+
+fn bidi_direction(ch: char) -> BidiDirection {
+    use unicode_bidi::BidiClass as Class;
+    match unicode_bidi::bidi_class(ch) {
+        Class::L => BidiDirection::Left,
+        Class::AN | Class::EN | Class::NSM | Class::CS | Class::ES | Class::ET | Class::BN => {
+            BidiDirection::LeftWeak
+        }
+        Class::R | Class::AL => BidiDirection::Right,
+        _ => BidiDirection::Neutral,
+    }
+}
+
+/// `CPDF_TextPage::CloseTempLine` (cpdf_textpage.cpp:990-1048): wrap the line
+/// text in CFX_BidiString's segmentation and emit it in pdfium's GetText
+/// order.  Right-direction segments (and neutral segments while the current
+/// direction is right) are emitted in reverse order with mirrored
+/// characters; `kLeftWeak` does not flip the current direction.
+///
+/// Returns the emitted text and the source char index for each output char,
+/// so per-character boxes can follow the reorder.
+fn bidi_close_line(text: &str) -> (String, Vec<usize>) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    // CFX_BidiChar: consecutive same-direction characters form segments.
+    let mut segments: Vec<(BidiDirection, std::ops::Range<usize>)> = Vec::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        let direction = bidi_direction(ch);
+        match segments.last_mut() {
+            Some((segment_direction, range)) if *segment_direction == direction => {
+                range.end = index + 1;
+            }
+            _ => segments.push((direction, index..index + 1)),
+        }
+    }
+    // CFX_BidiString with auto_order: more right segments than left ones
+    // reverses the segment order and the overall direction.
+    let right_count = segments
+        .iter()
+        .filter(|&&(direction, _)| direction == BidiDirection::Right)
+        .count();
+    let left_count = segments
+        .iter()
+        .filter(|&&(direction, _)| direction == BidiDirection::Left)
+        .count();
+    let mut overall_right = false;
+    if right_count > left_count {
+        segments.reverse();
+        overall_right = true;
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut order: Vec<usize> = Vec::with_capacity(chars.len());
+    let mut current_direction = if overall_right {
+        BidiDirection::Right
+    } else {
+        BidiDirection::Left
+    };
+    for (direction, range) in &segments {
+        if *direction == BidiDirection::Right
+            || (*direction == BidiDirection::Neutral && current_direction == BidiDirection::Right)
+        {
+            current_direction = BidiDirection::Right;
+            for &index in range.clone().collect::<Vec<_>>().iter().rev() {
+                output.push(crate::bidi_mirror::mirror_char(chars[index]));
+                order.push(index);
+            }
+        } else {
+            if *direction != BidiDirection::LeftWeak {
+                current_direction = BidiDirection::Left;
+            }
+            for index in range.clone() {
+                output.push(chars[index]);
+                order.push(index);
+            }
+        }
+    }
+    (output, order)
+}
+
 fn normalize_space_threshold(width: f64) -> f64 {
     if width < 400.0 {
         width / 2.0
@@ -1410,6 +1500,15 @@ fn finish_line(
             }
         }
     }
+    // pdfium emits each line through CloseTempLine: RTL (and trailing
+    // neutral) segments are reversed and mirrored.  Reorder the parallel
+    // character boxes with the same permutation.
+    let (text, order) = bidi_close_line(&text);
+    let char_boxes: Vec<Rect> = if order.len() == char_boxes.len() {
+        order.iter().map(|&index| char_boxes[index]).collect()
+    } else {
+        char_boxes
+    };
     let first = &runs[line.runs[0].0];
     let axis = run_axis(first);
     Some(TextLine {
@@ -1876,6 +1975,40 @@ mod tests {
         assert_eq!(lines[0].text, "PDF\u{2}creation");
         // One box per character, with the marker in the hyphen's slot.
         assert_eq!(lines[0].char_boxes.len(), 12);
+    }
+
+    #[test]
+    fn bidi_reverses_right_segments_and_mirrors_brackets() {
+        let (text, order) = bidi_close_line("abc אבג def");
+        assert_eq!(text, "abc גבא def");
+        assert_eq!(order, vec![0, 1, 2, 3, 6, 5, 4, 7, 8, 9, 10]);
+        // A right overall line reads right-to-left and mirrors its brackets.
+        let (text, order) = bidi_close_line("(אבג)");
+        assert_eq!(text, "(גבא)");
+        assert_eq!(order, vec![4, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn pdfium_text_page_reverses_a_right_segment() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = vec![
+            glyph('א', 10 * m, 100 * m, 12),
+            glyph('ב', 15 * m, 100 * m, 12),
+            glyph('ג', 20 * m, 100 * m, 12),
+        ];
+        for (index, glyph) in glyphs.iter_mut().enumerate() {
+            glyph.text_object = 1;
+            glyph.advance = Point::new(5 * m, 0);
+            if index > 0 {
+                glyph.origin = Point::new((10 + index as i64 * 5) * m, 100 * m);
+            }
+        }
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "גבא");
+        assert_eq!(text.lines[0].char_boxes.len(), 3);
     }
 
     #[test]

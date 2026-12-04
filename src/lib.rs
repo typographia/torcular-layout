@@ -178,6 +178,7 @@ pub use doc_ir::{
     SourceRun, SourceStyleSpan, TableGrid, TranslationProvider,
 };
 
+mod bidi_mirror;
 pub mod pdfjs_bidi;
 mod pdfjs_bidi_tables;
 
@@ -1378,8 +1379,7 @@ impl LayoutPage {
                     continue;
                 };
                 let position = (view.origin.x as f64 * ux + view.origin.y as f64 * uy) / SCALE;
-                let advance =
-                    (view.advance.x as f64 * ux + view.advance.y as f64 * uy) / SCALE;
+                let advance = (view.advance.x as f64 * ux + view.advance.y as f64 * uy) / SCALE;
                 let end = position + advance;
                 let baseline = view.origin.y as f64 / SCALE;
                 if view.glyph.flags.synthetic_space_before() {
