@@ -174,8 +174,9 @@ pub use doc_ir::{
     apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids,
     grid_from_rules, grid_from_rules_and_text, protected_spans, Association, CellBox, DocIr,
     FitResult, MockZhProvider, PageRules, Paragraph, ParagraphStatus, PerturbationProvider,
-    Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider, SourceGlyph, SourceLine,
-    SourceRun, SourceStyleSpan, TableGrid, TranslationProvider,
+    PairImportReport, ParagraphPair, Placeholder, Seg, SegText, SemClass, SemPage,
+    ShiftMockProvider, SourceGlyph, SourceLine, SourceRun, SourceStyleSpan, TableGrid,
+    TranslationProvider,
 };
 
 mod bidi_mirror;

@@ -2539,6 +2539,74 @@ impl DocIr {
         }
     }
 
+    /// Apply an explicit paragraph→target file, the "import pairs" stage of
+    /// the translation chain.  Unlike the provider path this preserves the
+    /// paragraph's placeholders by refusing to replace a segmented source
+    /// with one flat string; those paragraphs are reported and stay
+    /// untranslated.
+    pub fn apply_translation_pairs(&mut self, pairs: &[ParagraphPair]) -> PairImportReport {
+        use std::collections::{HashMap, HashSet};
+        let by_id: HashMap<u32, &ParagraphPair> = pairs.iter().map(|p| (p.id, p)).collect();
+        let mut report = PairImportReport::default();
+        let mut seen: HashSet<u32> = HashSet::new();
+        for page in &mut self.pages {
+            for paragraph in &mut page.paragraphs {
+                seen.insert(paragraph.id);
+                let translatable = paragraph.cell
+                    || matches!(
+                        paragraph.class,
+                        SemClass::Body
+                            | SemClass::Heading
+                            | SemClass::Caption
+                            | SemClass::Footnote
+                            | SemClass::ListItem
+                            | SemClass::Reference
+                    );
+                if !translatable {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    if by_id.contains_key(&paragraph.id) {
+                        report.policy_skipped += 1;
+                    }
+                    continue;
+                }
+                if paragraph.text.translatable_text().trim().is_empty() {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    report.missing += 1;
+                    continue;
+                }
+                let Some(pair) = by_id.get(&paragraph.id).copied() else {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    report.missing += 1;
+                    continue;
+                };
+                if pair.target.trim().is_empty() {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    report.missing += 1;
+                    continue;
+                }
+                if paragraph
+                    .text
+                    .segments
+                    .iter()
+                    .any(|segment| matches!(segment, Seg::Placeholder(_)))
+                {
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    report.placeholder_skipped.push(paragraph.id);
+                    continue;
+                }
+                paragraph.translation = Some(SegText::plain(pair.target.clone()));
+                paragraph.status = ParagraphStatus::Translated;
+                report.applied += 1;
+            }
+        }
+        report.unknown_ids = pairs
+            .iter()
+            .filter(|pair| !seen.contains(&pair.id))
+            .map(|pair| pair.id)
+            .collect();
+        report
+    }
+
     /// The association records for the current state (pair indices are
     /// 1:1 with source pages until an overflow pass re-flows them).
     pub fn associations(&self) -> Vec<Association> {
@@ -2556,6 +2624,34 @@ impl DocIr {
         }
         out
     }
+}
+
+/// One explicit source→target pair from the staged translation chain,
+/// keyed by Paragraph::id.  The source is carried for verification only.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ParagraphPair {
+    pub id: u32,
+    #[serde(default)]
+    pub source: String,
+    pub target: String,
+}
+
+/// What DocIr::apply_translation_pairs accepted, skipped or never saw.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PairImportReport {
+    /// Paragraphs that received their target.
+    pub applied: usize,
+    /// Translatable paragraphs with no target in the file (or an empty one).
+    pub missing: usize,
+    /// Pair ids that matched no paragraph.
+    pub unknown_ids: Vec<u32>,
+    /// Paragraphs left untranslated because their text carries placeholder
+    /// segments (formulas/citations): an explicit string cannot be split
+    /// around them without an alignment, so the source is re-emitted.
+    pub placeholder_skipped: Vec<u32>,
+    /// Pairs that named a paragraph the translation policy does not translate
+    /// (header/footer/formula/code/abandon).
+    pub policy_skipped: usize,
 }
 
 fn doc_ir_style_ref(paragraph: &mut Paragraph, _styles: &mut Vec<SegStyle>) -> SegStyle {
@@ -3350,6 +3446,93 @@ mod tests {
         );
         let assoc = ir.associations();
         assert_eq!(assoc.len(), 3);
+    }
+
+    #[test]
+    fn explicit_pairs_apply_by_id_and_report_placeholder_skips() {
+        let m = MICRO_POINTS_PER_POINT;
+        let paragraph = |id, text, placeholder: Option<Placeholder>| Paragraph {
+            id,
+            src_page: 0,
+            blocks: vec![],
+            region: Rect::new(0, 100 * m, 200 * m, 120 * m),
+            size_pt: 10.0,
+            style_id: 0,
+            class: SemClass::Body,
+            text: SegText {
+                segments: match placeholder {
+                    Some(placeholder) => vec![
+                        Seg::Text("Prior ".into()),
+                        Seg::Placeholder(placeholder),
+                        Seg::Text(" work".into()),
+                    ],
+                    None => vec![Seg::Text(text)],
+                },
+            },
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+            line_anchored: false,
+            has_vertical_line: false,
+            cell: false,
+        };
+        let mut ir = DocIr::default();
+        ir.pages.push(SemPage {
+            index: 1,
+            size: [612 * m, 792 * m],
+            paragraphs: vec![
+                paragraph(7, "Hello".into(), None),
+                paragraph(
+                    8,
+                    String::new(),
+                    Some(Placeholder {
+                        id: 0,
+                        kind: PlaceholderKind::Citation,
+                        source: 0..1,
+                        text: "[1]".into(),
+                        render: PlaceholderRender::Keep,
+                    }),
+                ),
+            ],
+        });
+        let pairs = vec![
+            ParagraphPair {
+                id: 7,
+                source: "Hello".into(),
+                target: "你好".into(),
+            },
+            ParagraphPair {
+                id: 8,
+                source: "Prior [1] work".into(),
+                target: "先前工作".into(),
+            },
+            ParagraphPair {
+                id: 99,
+                source: String::new(),
+                target: "orphan".into(),
+            },
+        ];
+        let report = ir.apply_translation_pairs(&pairs);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.placeholder_skipped, vec![8]);
+        assert_eq!(report.unknown_ids, vec![99]);
+        assert_eq!(report.missing, 0);
+        assert_eq!(
+            ir.pages[0].paragraphs[0].status,
+            ParagraphStatus::Translated
+        );
+        assert_eq!(
+            ir.pages[0].paragraphs[0]
+                .translation
+                .as_ref()
+                .map(SegText::translatable_text)
+                .as_deref(),
+            Some("你好")
+        );
+        assert_eq!(
+            ir.pages[0].paragraphs[1].status,
+            ParagraphStatus::Untranslated
+        );
     }
 
     #[test]
