@@ -1,20 +1,24 @@
 [package]
 name = "torcular-layout"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "PDF layout facts: page geometry, text runs and bidirectional ordering, shared by every Torcular layer."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-layout"
+rust-version = "1.88"
 
 [features]
-# pdf.js 的遗留 bidi 兼容模式（T1 文本 oracle 对齐路径）；默认走
-# unicode_bidi 的现代 UAX#9。
+# pdf.js's legacy bidi mode for the T1 text-oracle path; the default uses
+# unicode-bidi's modern UAX #9.
 pdfjs-bidi = []
 
 [dependencies]
-serde.workspace = true
+serde = { version = "1", features = ["derive", "rc"] }
 unicode-bidi = "0.3"
 rustc-hash = "2.1"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
