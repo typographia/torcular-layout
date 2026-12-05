@@ -173,8 +173,8 @@ pub mod doc_ir;
 pub use doc_ir::{
     apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids,
     grid_from_rules, grid_from_rules_and_text, protected_spans, Association, CellBox, DocIr,
-    FitResult, MockZhProvider, PageRules, Paragraph, ParagraphStatus, PerturbationProvider,
-    PairImportReport, ParagraphPair, Placeholder, Seg, SegText, SemClass, SemPage,
+    FitResult, MockZhProvider, PageRules, PairImportReport, Paragraph, ParagraphPair,
+    ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage,
     ShiftMockProvider, SourceGlyph, SourceLine, SourceRun, SourceStyleSpan, TableGrid,
     TranslationProvider,
 };
@@ -2811,10 +2811,19 @@ fn mcids_disjoint(a: &[u32], b: &[u32]) -> bool {
 /// nothing for ordinary text; very large gaps are layout joins (column
 /// continuations), not missing spaces, and stay unspaced.
 fn join_runs_with_spaces(runs: &[TextRun], table: &GlyphTable<'_>) -> String {
+    let texts: Vec<String> = runs.iter().map(|run| run.text.clone()).collect();
+    join_run_texts(runs, table, &texts)
+}
+
+/// The same join, with precomputed per-run texts (the translation IR feeds
+/// deduplicated run text through this).
+pub(crate) fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[String]) -> String {
     let mut text = String::with_capacity(runs.iter().map(|run| run.text.len() + 1).sum::<usize>());
     for (index, run) in runs.iter().enumerate() {
+        let current = texts.get(index).map_or("", String::as_str);
         if index > 0 {
             let previous = &runs[index - 1];
+            let previous_text = texts.get(index - 1).map_or("", String::as_str);
             let size = run.font_size.max(previous.font_size);
             let end = run_anchor(previous, table).x;
             let gap = run.origin.x - end;
@@ -2826,8 +2835,8 @@ fn join_runs_with_spaces(runs: &[TextRun], table: &GlyphTable<'_>) -> String {
             // fragments ('D = log c') and issue19971's bullet gap (0.14 x
             // size) both come from this.
             let bounded = gap > (size as f64 * 0.102) as Coord;
-            let ends_space = ends_with_whitespace(&previous.text);
-            let starts_space = starts_with_whitespace(&run.text);
+            let ends_space = ends_with_whitespace(previous_text);
+            let starts_space = starts_with_whitespace(current);
             if bounded && !ends_space && !starts_space && !text.ends_with(' ') {
                 text.push(' ');
             }
@@ -2837,9 +2846,63 @@ fn join_runs_with_spaces(runs: &[TextRun], table: &GlyphTable<'_>) -> String {
         if run.pending_space && !text.is_empty() && !text.ends_with(' ') {
             text.push(' ');
         }
-        text.push_str(&run.text);
+        text.push_str(current);
     }
     text
+}
+
+/// Per-run texts with pdfium's seven-glyph overlap dedup applied across the
+/// line: shadow text and faux bold paint the same source char code at the
+/// same origin, and the translation IR must not show those repeats.  Runs
+/// whose text does not map one char per glyph keep their text unchanged and
+/// reset the window.  Mirrors the text page's finish_line rule (same char
+/// code, same font, < 0.07 em apart, non-zero advance).
+pub(crate) fn dedup_run_texts(runs: &[TextRun], table: &GlyphTable<'_>) -> Vec<String> {
+    let mut recent: Vec<(u32, char, FontId, Point, (Coord, Coord))> = Vec::with_capacity(7);
+    let mut out = Vec::with_capacity(runs.len());
+    for run in runs {
+        let chars: Vec<char> = run.text.chars().collect();
+        if chars.len() != run.glyph_len as usize {
+            out.push(run.text.clone());
+            recent.clear();
+            continue;
+        }
+        let mut text = String::with_capacity(run.text.len());
+        for (offset, ch) in chars.iter().enumerate() {
+            let glyph = run.glyph_start as usize + offset;
+            if glyph >= table.len() {
+                text.push(*ch);
+                continue;
+            }
+            let style = table.style(glyph);
+            let advance = table.advance(glyph);
+            let origin = table.origin(glyph);
+            let code = table.char_code(glyph);
+            let duplicate = (advance.x != 0 || advance.y != 0)
+                && recent.iter().any(
+                    |&(recent_code, recent_char, recent_font, recent_origin, recent_advance)| {
+                        (if code != 0 && recent_code != 0 {
+                            code == recent_code
+                        } else {
+                            recent_char == *ch
+                        }) && recent_font == style.font
+                            && recent_advance == (advance.x, advance.y)
+                            && ((recent_origin.x - origin.x).abs() as f64) < 0.07 * style.size_h()
+                            && ((recent_origin.y - origin.y).abs() as f64) < 0.07 * style.size_h()
+                    },
+                );
+            if duplicate {
+                continue;
+            }
+            text.push(*ch);
+            recent.push((code, *ch, style.font, origin, (advance.x, advance.y)));
+            if recent.len() > 7 {
+                recent.remove(0);
+            }
+        }
+        out.push(text);
+    }
+    out
 }
 
 fn run_anchor(run: &TextRun, table: &GlyphTable<'_>) -> Point {

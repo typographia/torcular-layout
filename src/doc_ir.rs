@@ -573,10 +573,10 @@ fn citation_span(text: &str, open: usize) -> Option<(usize, usize)> {
 /// fullwidth forms) — used by the continuation merge for scripts that have
 /// no case.
 fn merge_column_groups<'a>(
-    groups: Vec<Vec<&'a FlatLine<'a>>>,
+    groups: Vec<Vec<&'a FlatLine>>,
     group_columns: &[usize],
     columns: &[(Coord, Coord)],
-) -> Vec<Vec<&'a FlatLine<'a>>> {
+) -> Vec<Vec<&'a FlatLine>> {
     // A paragraph flowing from column c to column c+1 was split by the
     // column regrouping, so its two halves must join again or the
     // translation breaks mid-sentence.  Conservative guards: the left
@@ -596,7 +596,7 @@ fn merge_column_groups<'a>(
             )
         })
     };
-    let mut merged: Vec<Vec<&FlatLine<'_>>> = Vec::with_capacity(groups.len());
+    let mut merged: Vec<Vec<&FlatLine>> = Vec::with_capacity(groups.len());
     let mut group_index = 0usize;
     while group_index < groups.len() {
         let group = &groups[group_index];
@@ -614,7 +614,7 @@ fn merge_column_groups<'a>(
             // end full-width mid-sentence, so the next group's lowercase/
             // CJK start carries the continuation decision.
             let _ = column_width;
-            let ends_open = !terminator(last.text);
+            let ends_open = !terminator(&last.text);
             let next_first = groups[group_index + 1].first().expect("non-empty group");
             let starts_lower = !next_first.vertical
                 && next_first
@@ -680,10 +680,11 @@ fn guess_class(
 }
 
 /// A flattened layout line with the metadata paragraph building needs.
-struct FlatLine<'a> {
+struct FlatLine {
     bbox: crate::Rect,
     baseline: crate::Coord,
-    text: &'a str,
+    /// Line text in translation order with pdfium's overlap dedup applied.
+    text: String,
     size: crate::Coord,
     font: String,
     vertical: bool,
@@ -1031,20 +1032,23 @@ pub fn build_paragraphs_full(
 
     // Flatten every layout line; vertical/rotated lines keep their own
     // paragraph (column logic assumes horizontal text).
-    let mut lines: Vec<FlatLine<'_>> = Vec::new();
+    let mut lines: Vec<FlatLine> = Vec::new();
     for block in &page.blocks {
         for line in &block.lines {
             if line.text.trim().is_empty() {
                 continue;
             }
             let runs = page.line_runs(line);
+            let table = page.table();
+            let run_texts = crate::dedup_run_texts(runs, &table);
+            let line_text = crate::join_run_texts(runs, &table, &run_texts);
             let size = runs.first().map(|run| run.font_size).unwrap_or(0);
             let vertical = runs.first().is_some_and(|run| run.vertical);
             let line_fill = runs.first().map(|run| run.fill_rgb).unwrap_or([0, 0, 0]);
             lines.push(FlatLine {
                 bbox: line.bbox,
                 baseline: line.baseline,
-                text: line.text.as_str(),
+                text: line_text,
                 size,
                 fill_rgb: line_fill,
                 font: runs
@@ -1074,9 +1078,10 @@ pub fn build_paragraphs_full(
                 },
                 runs: runs
                     .iter()
-                    .filter(|run| !run.text.trim().is_empty())
-                    .map(|run| FlatRun {
-                        text: run.text.clone(),
+                    .enumerate()
+                    .filter(|(_, run)| !run.text.trim().is_empty())
+                    .map(|(index, run)| FlatRun {
+                        text: run_texts[index].clone(),
                         font: run.font.to_string(),
                         x: run.origin.x,
                         advance: run.advance.x,
@@ -1129,7 +1134,7 @@ pub fn build_paragraphs_full(
         },
     );
     let span_width = (span_right - span_left).max(1);
-    let assigned: Vec<(usize, &FlatLine<'_>)> = lines
+    let assigned: Vec<(usize, &FlatLine)> = lines
         .iter()
         .map(|line| {
             if line.vertical {
@@ -1145,16 +1150,16 @@ pub fn build_paragraphs_full(
     // vertical gap is small relative to the line height and whose boxes
     // overlap horizontally.  The result keeps column order left-to-right
     // (reading order repair across columns is a later slice).
-    let mut groups: Vec<Vec<&FlatLine<'_>>> = Vec::new();
+    let mut groups: Vec<Vec<&FlatLine>> = Vec::new();
     let mut group_columns: Vec<usize> = Vec::new();
     for column in 0..=columns.len() {
-        let mut column_lines: Vec<&FlatLine<'_>> = assigned
+        let mut column_lines: Vec<&FlatLine> = assigned
             .iter()
             .filter(|(assigned_column, _)| *assigned_column == column)
             .map(|(_, line)| *line)
             .collect();
         column_lines.sort_by_key(|line| (std::cmp::Reverse(line.baseline), line.bbox.left));
-        let mut current: Vec<&FlatLine<'_>> = Vec::new();
+        let mut current: Vec<&FlatLine> = Vec::new();
         for line in column_lines {
             let join = match current.last() {
                 Some(previous) => {
@@ -1533,7 +1538,7 @@ pub fn build_paragraphs_full(
                 &group
                     .iter()
                     .map(|line| SourceLineSeed {
-                        text: line.text,
+                        text: &line.text,
                         font: line.font.as_str(),
                     })
                     .collect::<Vec<_>>(),
@@ -3233,6 +3238,33 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_source_text_dedups_overlapping_glyphs() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let mut glyphs = Vec::new();
+        for object in 1..=3 {
+            let mut g = glyph("基", 12 * m);
+            g.text_object = object;
+            g.origin = Point::new(10 * m, 100 * m);
+            g.advance = Point::new(12 * m, 0);
+            g.trm = [12 * m, 0, 0, 12 * m];
+            g.bbox_tight = Rect::new(10 * m, 88 * m, 22 * m, 112 * m);
+            glyphs.push(g);
+        }
+        page.set_glyphs(glyphs);
+        page.group();
+        // The layout line keeps the painted copies...
+        assert_eq!(page.blocks[0].lines[0].text.chars().count(), 3);
+        // ...the translation IR must not repeat them.
+        let paragraphs = build_paragraphs(&page, 792.0);
+        let text: String = paragraphs
+            .iter()
+            .map(|paragraph| paragraph.text.translatable_text())
+            .collect();
+        assert_eq!(text, "基");
+    }
+
+    #[test]
     fn blocks_become_paragraphs_with_roles_and_styles() {
         let m = MICRO_POINTS_PER_POINT;
         let mut page = LayoutPage::new(0, PageBox::default());
@@ -3294,7 +3326,7 @@ mod tests {
             // threshold the continuation merge requires.
             bbox: Rect::new(x, top - 12 * m, x + 120 * m, top),
             baseline: top - 10 * m,
-            text,
+            text: text.to_string(),
             size: 10 * m,
             font: "F1".to_string(),
             vertical: false,
@@ -3315,7 +3347,7 @@ mod tests {
         let group_columns = [0usize, 1];
         let merged = merge_column_groups(groups, &group_columns, &columns);
         assert_eq!(merged.len(), 1);
-        let texts: Vec<&str> = merged[0].iter().map(|line| line.text).collect();
+        let texts: Vec<&str> = merged[0].iter().map(|line| line.text.as_str()).collect();
         assert_eq!(
             texts,
             vec![
