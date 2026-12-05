@@ -1429,6 +1429,10 @@ fn normalize_space_threshold(width: f64) -> f64 {
     }
 }
 
+/// (source char code, decoded char, font, page origin, advance) of a recent
+/// real glyph, for pdfium's overlap-dedup window.
+type RecentGlyph = (u32, char, crate::FontId, Point, (Coord, Coord));
+
 fn finish_line(
     runs: &[TextRun],
     table: &crate::GlyphTable<'_>,
@@ -1448,8 +1452,16 @@ fn finish_line(
     let first_mcid = runs[line.runs[0].0].mcid;
     let mut mcid_shared = true;
 
+    let mut previous_show: Option<u32> = None;
+    // The last seven real glyphs of the line, for pdfium's overlap dedup
+    // (ProcessTextObjectItems, cpdf_textpage.cpp:1631-1652): shadow text and
+    // faux bold paint the same character twice within a 0.07-em window.
+    let mut recent: Vec<RecentGlyph> = Vec::with_capacity(7);
+
     for &(index, run_box, space_before) in &line.runs {
         let run = &runs[index];
+        let object_start = previous_show != Some(run.show_object);
+        previous_show = Some(run.show_object);
         if space_before {
             pending_space = !text.is_empty();
         }
@@ -1464,39 +1476,95 @@ fn finish_line(
         let chars: Vec<char> = run.text.chars().collect();
         let per_glyph = chars.len() == run.glyph_len as usize;
         for (offset, ch) in chars.iter().enumerate() {
+            let glyph = run.glyph_start as usize + offset;
             let glyph_box = if per_glyph {
-                table.bbox_tight(run.glyph_start as usize + offset)
+                table.bbox_tight(glyph)
             } else {
                 run_box
             };
+            if let Some(last) = object_rects.last_mut() {
+                *last = last.union(glyph_box);
+            }
             if ch.is_whitespace() {
                 if !text.is_empty() {
                     pending_space = true;
                 }
                 char_boxes.push(Rect::ZERO);
-            } else {
-                if pending_space {
-                    text.push(' ');
-                    char_boxes.push(Rect::ZERO);
+                continue;
+            }
+            // A redraw repeats the same source char code in the same font
+            // within 0.07 em (ProcessTextObjectItems, cpdf_textpage.cpp:
+            // 1631-1652).  The window is the last seven characters of the
+            // line.  Glyphs without a recorded code (tests, synthetic pages)
+            // fall back to the decoded character.
+            let glyph_info = per_glyph.then(|| {
+                let style = table.style(glyph);
+                let advance = table.advance(glyph);
+                (
+                    table.char_code(glyph),
+                    style.font,
+                    0.07 * style.size_h(),
+                    table.origin(glyph),
+                    (advance.x, advance.y),
+                )
+            });
+            let duplicate = glyph_info.is_some_and(|(code, font, threshold, origin, advance)| {
+                // A zero-width glyph has no advance of its own; pdfium's
+                // origin window cannot tell two such items apart, and they
+                // are usually pieces of one source glyph.
+                (advance.0 != 0 || advance.1 != 0)
+                    && recent.iter().any(
+                        |&(
+                            recent_code,
+                            recent_char,
+                            recent_font,
+                            recent_origin,
+                            recent_advance,
+                        )| {
+                            (if code != 0 && recent_code != 0 {
+                                code == recent_code
+                            } else {
+                                recent_char == *ch
+                            }) && recent_font == font
+                                // Same char code implies the same width.
+                                && recent_advance == advance
+                                && ((recent_origin.x - origin.x).abs() as f64) < threshold
+                                && ((recent_origin.y - origin.y).abs() as f64) < threshold
+                        },
+                    )
+            });
+            if duplicate {
+                // pdfium's i == 0 branch: the object's first item is a
+                // redraw, so the pending generated space belongs to nothing.
+                if object_start && offset == 0 {
                     pending_space = false;
                 }
-                // pdfium's AddCharInfo expands the Latin ligature range into
-                // kPiece characters, each keeping the ligature's box.
-                match ligature_expansion(*ch) {
-                    Some(expansion) => {
-                        for piece in expansion.chars() {
-                            text.push(piece);
-                            char_boxes.push(glyph_box);
-                        }
-                    }
-                    None => {
-                        text.push(*ch);
+                continue;
+            }
+            if pending_space {
+                text.push(' ');
+                char_boxes.push(Rect::ZERO);
+                pending_space = false;
+            }
+            // pdfium's AddCharInfo expands the Latin ligature range into
+            // kPiece characters, each keeping the ligature's box.
+            match ligature_expansion(*ch) {
+                Some(expansion) => {
+                    for piece in expansion.chars() {
+                        text.push(piece);
                         char_boxes.push(glyph_box);
                     }
                 }
+                None => {
+                    text.push(*ch);
+                    char_boxes.push(glyph_box);
+                }
             }
-            if let Some(last) = object_rects.last_mut() {
-                *last = last.union(glyph_box);
+            if let Some((code, font, _, origin, advance)) = glyph_info {
+                recent.push((code, *ch, font, origin, advance));
+                if recent.len() > 7 {
+                    recent.remove(0);
+                }
             }
         }
     }
@@ -1975,6 +2043,66 @@ mod tests {
         assert_eq!(lines[0].text, "PDF\u{2}creation");
         // One box per character, with the marker in the hyphen's slot.
         assert_eq!(lines[0].char_boxes.len(), 12);
+    }
+
+    #[test]
+    fn overlapping_same_glyph_is_deduped() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        // Faux bold paints the same character twice, half a point apart;
+        // 0.07 em at 12pt is 0.84pt, so the second is a redraw.
+        let mut first = glyph('A', 10 * m, 100 * m, 12);
+        first.text_object = 1;
+        let mut second = glyph('A', 10 * m + m / 2, 100 * m, 12);
+        second.text_object = 1;
+        page.set_glyphs(vec![first, second]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "A");
+        assert_eq!(text.lines[0].char_boxes.len(), 1);
+    }
+
+    #[test]
+    fn same_character_with_a_different_width_is_not_deduped() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        // A zero-width 'f' followed by a normal 'f' at the same origin: two
+        // different char codes that decode to the same character, so pdfium's
+        // char-code comparison keeps both.
+        let mut zero = glyph('f', 10 * m, 100 * m, 12);
+        zero.advance = Point::ZERO;
+        zero.text_object = 1;
+        let mut normal = glyph('f', 10 * m, 100 * m, 12);
+        normal.text_object = 1;
+        page.set_glyphs(vec![zero, normal]);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "ff");
+    }
+
+    #[test]
+    fn glyphs_beyond_the_dedup_window_are_kept() {
+        let m = MICRO_POINTS_PER_POINT;
+        let mut page = LayoutPage::new(1, PageBox::default());
+        let text: Vec<char> = "ABCDEFGH".chars().collect();
+        let mut glyphs: Vec<Glyph> = text
+            .iter()
+            .enumerate()
+            .map(|(index, &ch)| {
+                let mut glyph = glyph(ch, (10 + index as i64 * 5) * m, 100 * m, 12);
+                glyph.text_object = 1;
+                glyph
+            })
+            .collect();
+        // A ninth character repeats the first, but its entry has already
+        // left the seven-character look-back window.
+        let mut repeated = glyph('A', 10 * m + m / 2, 100 * m, 12);
+        repeated.text_object = 1;
+        glyphs.push(repeated);
+        page.set_glyphs(glyphs);
+        let text = page.build_pdfium_text_page();
+        assert_eq!(text.lines.len(), 1);
+        assert_eq!(text.lines[0].text, "ABCDEFGHA");
     }
 
     #[test]

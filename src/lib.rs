@@ -409,6 +409,10 @@ impl GlyphStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlyphCompact {
     pub text: GlyphText,
+    /// Source character code before ToUnicode, the identity pdfium's text
+    /// page compares for duplicate glyphs.  Zero when the glyph did not come
+    /// from the content interpreter (tests, synthetic pages).
+    pub char_code: u32,
     /// Origin relative to `LayoutPage::origin_base`.
     pub origin: [Coord; 2],
     /// Absolute advance vector.
@@ -490,6 +494,13 @@ impl<'a> GlyphTable<'a> {
     #[inline]
     pub fn glyph(&self, index: usize) -> &'a GlyphCompact {
         &self.glyphs[index]
+    }
+
+    /// pdfium's source char code for duplicate-glyph testing; zero when the
+    /// glyph was not recorded by the content interpreter.
+    #[inline]
+    pub fn char_code(&self, index: usize) -> u32 {
+        self.glyphs[index].char_code
     }
 
     #[inline]
@@ -1724,6 +1735,7 @@ impl LayoutPage {
             let text_flags = text_flags_for(&self.texts, glyph.text);
             self.glyphs.push(GlyphCompact {
                 text: glyph.text,
+                char_code: 0,
                 origin,
                 advance,
                 pen_delta,
