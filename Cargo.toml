@@ -11,9 +11,6 @@ rust-version = "1.88"
 # pdf.js's legacy bidi mode for the T1 text-oracle path; the default uses
 # unicode-bidi's modern UAX #9.
 pdfjs-bidi = []
-# The translation-facing DocIr/Paragraph model.  Off by default: a reader-only
-# build has no translation semantics.  Translation consumers opt in.
-translation-doc-ir = []
 
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }

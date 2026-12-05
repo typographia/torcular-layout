@@ -168,18 +168,6 @@ impl Default for PageBox {
     }
 }
 
-#[cfg(feature = "translation-doc-ir")]
-pub mod doc_ir;
-
-#[cfg(feature = "translation-doc-ir")]
-pub use doc_ir::{
-    apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids,
-    grid_from_rules, grid_from_rules_and_text, protected_spans, Association, CellBox, DocIr,
-    FitResult, MockZhProvider, PageRules, PairImportReport, Paragraph, ParagraphPair,
-    ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage,
-    ShiftMockProvider, SourceGlyph, SourceLine, SourceRun, SourceStyleSpan, TableGrid,
-    TranslationProvider,
-};
 
 mod bidi_mirror;
 pub mod pdfjs_bidi;
@@ -832,6 +820,22 @@ pub struct Block {
     pub lines: Vec<Line>,
 }
 
+/// Axis-aligned table rules extracted from a page's display list, in page
+/// micro-points.  A born-digital table draws its grid as vector paths, so the
+/// cell structure is recoverable from the rules that cross a region.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRules {
+    pub horizontal: Vec<(Coord, Coord, Coord)>,
+    pub vertical: Vec<(Coord, Coord, Coord)>,
+}
+
+impl PageRules {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.horizontal.is_empty() && self.vertical.is_empty()
+    }
+}
+
 /// A page's text geometry.  Paths, images and paint order live in the display
 /// list, not here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1002,7 +1006,6 @@ impl Serialize for LayoutPage {
     }
 }
 
-#[cfg(test)]
 fn clamp_i32(value: Coord) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
@@ -1699,8 +1702,10 @@ impl LayoutPage {
         self.blocks = build_blocks(lines, &self.mcids);
     }
 
-    /// Test-only convenience: install materialized glyphs into compact storage.
-    #[cfg(test)]
+    /// Install materialized glyphs into compact storage.
+    ///
+    /// Primarily for tests and builders that start from `Glyph` values rather
+    /// than the compact per-page records.
     pub fn set_glyphs(&mut self, glyphs: Vec<Glyph>) {
         self.glyphs.clear();
         self.bboxes.clear();
@@ -2819,7 +2824,7 @@ fn join_runs_with_spaces(runs: &[TextRun], table: &GlyphTable<'_>) -> String {
 
 /// The same join, with precomputed per-run texts (the translation IR feeds
 /// deduplicated run text through this).
-pub(crate) fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[String]) -> String {
+pub fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[String]) -> String {
     let mut text = String::with_capacity(runs.iter().map(|run| run.text.len() + 1).sum::<usize>());
     for (index, run) in runs.iter().enumerate() {
         let current = texts.get(index).map_or("", String::as_str);
@@ -2859,7 +2864,7 @@ pub(crate) fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[
 /// whose text does not map one char per glyph keep their text unchanged and
 /// reset the window.  Mirrors the text page's finish_line rule (same char
 /// code, same font, < 0.07 em apart, non-zero advance).
-pub(crate) fn dedup_run_texts(runs: &[TextRun], table: &GlyphTable<'_>) -> Vec<String> {
+pub fn dedup_run_texts(runs: &[TextRun], table: &GlyphTable<'_>) -> Vec<String> {
     let mut recent: Vec<(u32, char, FontId, Point, (Coord, Coord))> = Vec::with_capacity(7);
     let mut out = Vec::with_capacity(runs.len());
     for run in runs {
