@@ -118,6 +118,22 @@ impl Rect {
     }
 }
 
+/// Axis-aligned rules (table borders/gridlines) on a page, in page
+/// micro-points.  Horizontal entries are `(x0, x1, y)`, vertical entries
+/// `(y0, y1, x)`; a born-digital PDF draws its table grid as vector paths,
+/// so the cell structure is recoverable without a structure model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageRules {
+    pub horizontal: Vec<(Coord, Coord, Coord)>,
+    pub vertical: Vec<(Coord, Coord, Coord)>,
+}
+
+impl PageRules {
+    pub fn is_empty(&self) -> bool {
+        self.horizontal.is_empty() && self.vertical.is_empty()
+    }
+}
+
 const fn min(a: Coord, b: Coord) -> Coord {
     if a < b {
         a
@@ -175,7 +191,7 @@ pub mod doc_ir;
 pub use doc_ir::{
     apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids,
     grid_from_rules, grid_from_rules_and_text, protected_spans, Association, CellBox, DocIr,
-    FitResult, MockZhProvider, PageRules, PairImportReport, Paragraph, ParagraphPair,
+    FitResult, MockZhProvider, PairImportReport, Paragraph, ParagraphPair,
     ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage,
     ShiftMockProvider, SourceGlyph, SourceLine, SourceRun, SourceStyleSpan, TableGrid,
     TranslationProvider,
@@ -186,7 +202,9 @@ pub mod pdfjs_bidi;
 mod pdfjs_bidi_tables;
 
 mod flow;
+pub mod search;
 mod textpage;
+pub use search::{search_page, search_text_page, SearchHit, SearchLine, SearchPage, SearchPolicy};
 pub use textpage::{TextChunk, TextLine, TextPage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

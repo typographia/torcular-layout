@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Coord, LayoutPage, Rect, MICRO_POINTS_PER_POINT};
+use crate::{Coord, LayoutPage, PageRules, Rect, MICRO_POINTS_PER_POINT};
 
 /// Semantic role of a paragraph, consumed by the typesetter and the
 /// translation policy (what to translate, what to skip).
@@ -1688,22 +1688,6 @@ impl CellBox {
             right: self.right,
             top: self.top,
         }
-    }
-}
-
-/// Axis-aligned rules (table borders/gridlines) on a page, in page
-/// micro-points.  Horizontal entries are `(x0, x1, y)`, vertical entries
-/// `(y0, y1, x)`; a born-digital PDF draws its table grid as vector paths,
-/// so the cell structure is recoverable WITHOUT a structure model.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PageRules {
-    pub horizontal: Vec<(Coord, Coord, Coord)>,
-    pub vertical: Vec<(Coord, Coord, Coord)>,
-}
-
-impl PageRules {
-    pub fn is_empty(&self) -> bool {
-        self.horizontal.is_empty() && self.vertical.is_empty()
     }
 }
 
