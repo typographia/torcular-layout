@@ -263,6 +263,26 @@ pub struct Paragraph {
     pub cell: bool,
 }
 
+impl Paragraph {
+    /// The default translation policy: body/heading/caption/footnote/list/
+    /// reference prose is translated, and so is a table cell — the class
+    /// policy applies to whole-paragraph tables, not to their cells.
+    /// Headers, footers, formulas, tables, abandon regions and everything
+    /// else are kept verbatim.
+    pub fn is_translatable(&self) -> bool {
+        self.cell
+            || matches!(
+                self.class,
+                SemClass::Body
+                    | SemClass::Heading
+                    | SemClass::Caption
+                    | SemClass::Footnote
+                    | SemClass::ListItem
+                    | SemClass::Reference
+            )
+    }
+}
+
 /// The typesetter's verdict for one paragraph.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FitResult {
@@ -2472,20 +2492,7 @@ impl DocIr {
     pub fn apply_translation(&mut self, provider: &mut dyn TranslationProvider) {
         for page in &mut self.pages {
             for paragraph in &mut page.paragraphs {
-                // Cell paragraphs (external table structure) carry Table
-                // class but ARE the translation unit — the class policy
-                // applies to whole-paragraph tables, not to their cells.
-                if !paragraph.cell
-                    && !matches!(
-                        paragraph.class,
-                        SemClass::Body
-                            | SemClass::Heading
-                            | SemClass::Caption
-                            | SemClass::Footnote
-                            | SemClass::ListItem
-                            | SemClass::Reference
-                    )
-                {
+                if !paragraph.is_translatable() {
                     paragraph.status = ParagraphStatus::Untranslated;
                     continue;
                 }
@@ -2541,17 +2548,7 @@ impl DocIr {
         for page in &mut self.pages {
             for paragraph in &mut page.paragraphs {
                 seen.insert(paragraph.id);
-                let translatable = paragraph.cell
-                    || matches!(
-                        paragraph.class,
-                        SemClass::Body
-                            | SemClass::Heading
-                            | SemClass::Caption
-                            | SemClass::Footnote
-                            | SemClass::ListItem
-                            | SemClass::Reference
-                    );
-                if !translatable {
+                if !paragraph.is_translatable() {
                     paragraph.status = ParagraphStatus::Untranslated;
                     if by_id.contains_key(&paragraph.id) {
                         report.policy_skipped += 1;
