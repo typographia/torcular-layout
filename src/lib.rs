@@ -186,6 +186,9 @@ impl Default for PageBox {
 
 #[cfg(feature = "translation-doc-ir")]
 pub mod doc_ir;
+pub mod xy_cut;
+
+pub use xy_cut::xy_cut_order;
 
 #[cfg(feature = "translation-doc-ir")]
 pub use doc_ir::{
