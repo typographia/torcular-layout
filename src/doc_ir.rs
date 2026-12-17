@@ -261,6 +261,12 @@ pub struct Paragraph {
     /// inside the cell instead of re-anchoring line by line.
     #[serde(default)]
     pub cell: bool,
+    /// The paragraph was translated together with its cross-page
+    /// continuation (the sentence runs from the bottom of one page to the
+    /// top of the next): the provider saw the joined text once and the
+    /// translation was split back at the page break.
+    #[serde(default)]
+    pub merged: bool,
 }
 
 impl Paragraph {
@@ -1570,6 +1576,7 @@ pub fn build_paragraphs_full(
             line_anchored,
             has_vertical_line,
             cell: false,
+            merged: false,
         });
     }
     (paragraphs, styles, paragraph_lines)
@@ -2251,6 +2258,7 @@ pub fn apply_cell_grids(
                 line_anchored: false,
                 has_vertical_line: false,
                 cell: true,
+                merged: false,
             });
             next_id += 1;
             out_lines.push(cell_lines);
@@ -2398,6 +2406,7 @@ pub fn apply_cell_grids(
                     line_anchored: true,
                     has_vertical_line: false,
                     cell: false,
+                    merged: false,
                 });
                 next_id += 1;
                 out_lines.push(residual_lines);
@@ -2492,6 +2501,11 @@ impl DocIr {
     pub fn apply_translation(&mut self, provider: &mut dyn TranslationProvider) {
         for page in &mut self.pages {
             for paragraph in &mut page.paragraphs {
+                // A paragraph already translated by the cross-page merge pass
+                // keeps that translation (one provider call per sentence).
+                if paragraph.status == ParagraphStatus::Translated {
+                    continue;
+                }
                 if !paragraph.is_translatable() {
                     paragraph.status = ParagraphStatus::Untranslated;
                     continue;
@@ -3426,6 +3440,7 @@ mod tests {
             line_anchored: false,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         });
         ir.pages[0].paragraphs.push(Paragraph {
             id: 2,
@@ -3442,6 +3457,7 @@ mod tests {
             line_anchored: false,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         });
         ir.apply_translation(&mut PerturbationProvider::new(1, 20, 20));
         assert_eq!(
@@ -3488,6 +3504,7 @@ mod tests {
             line_anchored: false,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         };
         let mut ir = DocIr::default();
         ir.pages.push(SemPage {
@@ -3596,6 +3613,7 @@ mod tests {
             line_anchored: false,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         });
         let text_segments_count = ir.pages[0].paragraphs[0].text.segments.len();
         ir.apply_translation(&mut provider);
@@ -3848,6 +3866,7 @@ mod cell_grid_tests {
             line_anchored: true,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         }
     }
 
