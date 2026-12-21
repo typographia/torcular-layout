@@ -174,7 +174,9 @@ pub mod pdfjs_bidi;
 mod pdfjs_bidi_tables;
 
 mod flow;
+pub mod search;
 mod textpage;
+pub use search::{search_page, search_text_page, SearchHit, SearchLine, SearchPage, SearchPolicy};
 pub use textpage::{TextChunk, TextLine, TextPage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
