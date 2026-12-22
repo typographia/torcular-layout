@@ -168,7 +168,6 @@ impl Default for PageBox {
     }
 }
 
-
 mod bidi_mirror;
 pub mod pdfjs_bidi;
 mod pdfjs_bidi_tables;
