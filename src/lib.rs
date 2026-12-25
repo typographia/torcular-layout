@@ -2840,7 +2840,7 @@ fn join_runs_with_spaces(runs: &[TextRun], table: &GlyphTable<'_>) -> String {
 
 /// The same join, with precomputed per-run texts (the translation IR feeds
 /// deduplicated run text through this).
-pub(crate) fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[String]) -> String {
+pub fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[String]) -> String {
     let mut text = String::with_capacity(runs.iter().map(|run| run.text.len() + 1).sum::<usize>());
     for (index, run) in runs.iter().enumerate() {
         let current = texts.get(index).map_or("", String::as_str);
@@ -2880,7 +2880,7 @@ pub(crate) fn join_run_texts(runs: &[TextRun], table: &GlyphTable<'_>, texts: &[
 /// whose text does not map one char per glyph keep their text unchanged and
 /// reset the window.  Mirrors the text page's finish_line rule (same char
 /// code, same font, < 0.07 em apart, non-zero advance).
-pub(crate) fn dedup_run_texts(runs: &[TextRun], table: &GlyphTable<'_>) -> Vec<String> {
+pub fn dedup_run_texts(runs: &[TextRun], table: &GlyphTable<'_>) -> Vec<String> {
     let mut recent: Vec<(u32, char, FontId, Point, (Coord, Coord))> = Vec::with_capacity(7);
     let mut out = Vec::with_capacity(runs.len());
     for run in runs {
