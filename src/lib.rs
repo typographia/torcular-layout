@@ -194,10 +194,9 @@ pub use xy_cut::xy_cut_order;
 pub use doc_ir::{
     apply_cell_grids, build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids,
     grid_from_rules, grid_from_rules_and_text, protected_spans, Association, CellBox, DocIr,
-    FitResult, MockZhProvider, PairImportReport, Paragraph, ParagraphPair,
-    ParagraphStatus, PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage,
-    ShiftMockProvider, SourceGlyph, SourceLine, SourceRun, SourceStyleSpan, TableGrid,
-    TranslationProvider,
+    FitResult, MockZhProvider, PairImportReport, Paragraph, ParagraphPair, ParagraphStatus,
+    PerturbationProvider, Placeholder, Seg, SegText, SemClass, SemPage, ShiftMockProvider,
+    SourceGlyph, SourceLine, SourceRun, SourceStyleSpan, TableGrid, TranslationProvider,
 };
 
 mod bidi_mirror;
@@ -1074,6 +1073,11 @@ impl LayoutPage {
             texts: &self.texts,
             origin_base: self.origin_base,
         }
+    }
+
+    /// The page's layout blocks in reading order.
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
     }
 
     /// Decode one glyph for consumers that need a full record.
