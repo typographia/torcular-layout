@@ -1693,6 +1693,9 @@ fn keep_symbol_char(ch: char) -> bool {
     )
 }
 
+mod analysis;
+pub use analysis::*;
+
 mod grid;
 pub use grid::*;
 

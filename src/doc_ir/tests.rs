@@ -956,3 +956,317 @@ mod protected_tests {
         assert!(spans("Section 2.1 explains it").is_empty());
     }
 }
+
+fn analysis_paragraph(id: u32, bottom_pt: i64, text: &str) -> Paragraph {
+    let m = MICRO_POINTS_PER_POINT;
+    Paragraph {
+        id,
+        src_page: 1,
+        blocks: Vec::new(),
+        region: Rect::new(0, bottom_pt * m, 100 * m, (bottom_pt + 20) * m),
+        size_pt: 10.0,
+        style_id: 0,
+        class: SemClass::Body,
+        text: SegText::plain(text.to_string()),
+        translation: None,
+        fit: None,
+        status: ParagraphStatus::Pending,
+        line_anchored: false,
+        has_vertical_line: false,
+        cell: false,
+        merged: false,
+    }
+}
+
+fn analysis_source_line(text: &str, baseline_pt: i64) -> SourceLine {
+    SourceLine {
+        text: text.to_string(),
+        x_pt: 0.0,
+        baseline_pt: baseline_pt as f64,
+        width_pt: 100.0,
+        segments: Vec::new(),
+        fill_rgb: [0, 0, 0],
+        runs_typography: Vec::new(),
+        font: "Helvetica".into(),
+        span_text: String::new(),
+        style_spans: Vec::new(),
+        words: Vec::new(),
+        orientation_deg: 0,
+        italic_angle_deg: 0.0,
+        size_pt: 10.0,
+    }
+}
+
+fn analyzed_line(bbox: [f64; 4], text: &str) -> AnalyzedLine {
+    AnalyzedLine {
+        bbox,
+        text: text.to_string(),
+    }
+}
+
+fn analyzed_region(
+    label: &str,
+    bbox: [f64; 4],
+    order: Option<u32>,
+    lines: Vec<AnalyzedLine>,
+) -> AnalyzedRegion {
+    AnalyzedRegion {
+        label: label.to_string(),
+        bbox,
+        order,
+        confidence: None,
+        lines,
+    }
+}
+
+#[test]
+fn layout_analysis_maps_labels_tables_and_ocr_words() {
+    let analysis = LayoutAnalysis {
+        producer: Some("ppocr".into()),
+        pages: vec![AnalyzedPage {
+            page: Some(1),
+            regions: vec![
+                analyzed_region("title", [0.0, 700.0, 612.0, 740.0], Some(0), Vec::new()),
+                analyzed_region("text", [0.0, 600.0, 612.0, 690.0], Some(1), Vec::new()),
+                analyzed_region("figure", [0.0, 400.0, 300.0, 580.0], None, Vec::new()),
+                analyzed_region(
+                    "text",
+                    [70.0, 600.0, 520.0, 680.0],
+                    Some(2),
+                    vec![
+                        analyzed_line([72.0, 640.0, 480.0, 660.0], "Hello OCR world"),
+                        analyzed_line([72.0, 610.0, 300.0, 630.0], "second line"),
+                    ],
+                ),
+            ],
+            tables: vec![AnalyzedTable {
+                bbox: [10.0, 100.0, 310.0, 160.0],
+                cells: vec![
+                    AnalyzedCell {
+                        bbox: [10.0, 100.0, 160.0, 160.0],
+                        row: None,
+                        column: None,
+                        row_span: 1,
+                        col_span: 1,
+                        header: true,
+                    },
+                    AnalyzedCell {
+                        bbox: [160.0, 100.0, 310.0, 160.0],
+                        row: None,
+                        column: None,
+                        row_span: 1,
+                        col_span: 1,
+                        header: false,
+                    },
+                ],
+            }],
+        }],
+    };
+    assert_eq!(analysis.producer.as_deref(), Some("ppocr"));
+    let page = analysis.page(1).expect("page by position");
+    assert_eq!(page.regions.len(), 4);
+    assert_eq!(class_for_label("title"), Some(SemClass::Heading));
+    assert_eq!(class_for_label("text_block"), Some(SemClass::Body));
+    assert_eq!(class_for_label("figure"), Some(SemClass::Abandon));
+    assert_eq!(class_for_label("table"), None);
+    assert_eq!(class_for_label("unknown-label"), None);
+    for class in [
+        SemClass::Body,
+        SemClass::Heading,
+        SemClass::Caption,
+        SemClass::Footnote,
+        SemClass::Header,
+        SemClass::Footer,
+        SemClass::Formula,
+        SemClass::ListItem,
+        SemClass::Reference,
+        SemClass::Code,
+        SemClass::Abandon,
+    ] {
+        assert_eq!(
+            class_for_label(label_for_class(class)),
+            Some(class),
+            "label round trip for {class:?}"
+        );
+    }
+    assert_eq!(class_for_label("page-footer"), Some(SemClass::Footer));
+    assert_eq!(class_for_label("ref_text"), Some(SemClass::Reference));
+    assert_eq!(class_for_label("page_footnote"), Some(SemClass::Footnote));
+
+    let grids = page.table_grids();
+    assert_eq!(grids.len(), 1);
+    let m = MICRO_POINTS_PER_POINT;
+    assert_eq!(
+        grids[0].region,
+        Rect::new(10 * m, 100 * m, 310 * m, 160 * m)
+    );
+    assert_eq!(
+        grids[0].cells,
+        vec![
+            CellBox {
+                left: 10 * m,
+                bottom: 100 * m,
+                right: 160 * m,
+                top: 160 * m,
+            },
+            CellBox {
+                left: 160 * m,
+                bottom: 100 * m,
+                right: 310 * m,
+                top: 160 * m,
+            },
+        ]
+    );
+
+    // OCR words on a textless/scanned page synthesize one translatable
+    // paragraph with two OCR source lines.
+    let mut sem = SemPage {
+        index: 1,
+        size: [612 * m, 792 * m],
+        paragraphs: Vec::new(),
+    };
+    let mut source_lines = Vec::new();
+    analysis
+        .page(1)
+        .expect("page")
+        .apply_to_page(&mut sem, &mut source_lines);
+    assert_eq!(sem.paragraphs.len(), 1, "only the region carrying OCR words");
+    let paragraph = &sem.paragraphs[0];
+    assert_eq!(
+        paragraph.text.translatable_text(),
+        "Hello OCR world second line"
+    );
+    assert_eq!(paragraph.class, SemClass::Body);
+    assert_eq!(paragraph.src_page, 1);
+    assert!(paragraph.size_pt > 10.0, "size follows the OCR line box");
+    assert_eq!(source_lines.len(), 1);
+    assert_eq!(source_lines[0].len(), 2);
+    assert_eq!(source_lines[0][0].text, "Hello OCR world");
+    assert_eq!(source_lines[0][0].font, "OCR");
+    assert!(source_lines[0][0].baseline_pt >= 640.0);
+}
+
+#[test]
+fn layout_analysis_applies_labels_reading_order_and_keeps_partial_order() {
+    let m = MICRO_POINTS_PER_POINT;
+    let mut page = SemPage {
+        index: 1,
+        size: [612 * m, 792 * m],
+        paragraphs: vec![
+            analysis_paragraph(1, 200, "Body A"),
+            analysis_paragraph(2, 150, "Title"),
+            analysis_paragraph(3, 100, "Body B"),
+        ],
+    };
+    let mut lines = vec![
+        vec![analysis_source_line("Body A", 210)],
+        vec![analysis_source_line("Title", 160)],
+        vec![analysis_source_line("Body B", 110)],
+    ];
+    let full = AnalyzedPage {
+        page: Some(1),
+        regions: vec![
+            analyzed_region("text", [0.0, 200.0, 100.0, 220.0], Some(1), Vec::new()),
+            analyzed_region("title", [0.0, 150.0, 100.0, 170.0], Some(0), Vec::new()),
+            analyzed_region("text", [0.0, 100.0, 100.0, 120.0], Some(2), Vec::new()),
+        ],
+        tables: Vec::new(),
+    };
+    full.apply_to_page(&mut page, &mut lines);
+    assert_eq!(page.paragraphs[0].class, SemClass::Heading);
+    assert_eq!(page.paragraphs[1].class, SemClass::Body);
+    let texts: Vec<String> = page
+        .paragraphs
+        .iter()
+        .map(|paragraph| paragraph.text.translatable_text())
+        .collect();
+    assert_eq!(texts, ["Title", "Body A", "Body B"]);
+    assert_eq!(lines[0][0].text, "Title");
+    assert_eq!(lines[1][0].text, "Body A");
+
+    // Partial coverage: labels still apply, but builder order stays stable
+    // so the uncovered paragraph is not pushed to the end.
+    let mut page = SemPage {
+        index: 1,
+        size: [612 * m, 792 * m],
+        paragraphs: vec![
+            analysis_paragraph(1, 200, "Body A"),
+            analysis_paragraph(2, 150, "Title"),
+            analysis_paragraph(3, 100, "Uncovered footer"),
+        ],
+    };
+    let mut lines = vec![
+        vec![analysis_source_line("Body A", 210)],
+        vec![analysis_source_line("Title", 160)],
+        vec![analysis_source_line("Uncovered footer", 110)],
+    ];
+    let partial = AnalyzedPage {
+        page: Some(1),
+        regions: vec![
+            analyzed_region("text", [0.0, 200.0, 100.0, 220.0], Some(1), Vec::new()),
+            analyzed_region("title", [0.0, 150.0, 100.0, 170.0], Some(0), Vec::new()),
+        ],
+        tables: Vec::new(),
+    };
+    partial.apply_to_page(&mut page, &mut lines);
+    let texts: Vec<String> = page
+        .paragraphs
+        .iter()
+        .map(|paragraph| paragraph.text.translatable_text())
+        .collect();
+    assert_eq!(texts, ["Body A", "Title", "Uncovered footer"]);
+    assert_eq!(page.paragraphs[0].class, SemClass::Body);
+    assert_eq!(page.paragraphs[1].class, SemClass::Heading);
+}
+
+#[test]
+fn layout_analysis_ocr_fills_empty_text_without_overwriting_reader_text() {
+    let m = MICRO_POINTS_PER_POINT;
+    let analyzed = AnalyzedPage {
+        page: Some(1),
+        regions: vec![
+            analyzed_region(
+                "text",
+                [0.0, 600.0, 100.0, 620.0],
+                None,
+                vec![analyzed_line([0.0, 600.0, 100.0, 620.0], "Filled by OCR")],
+            ),
+            analyzed_region(
+                "text",
+                [0.0, 500.0, 100.0, 520.0],
+                None,
+                vec![analyzed_line([0.0, 500.0, 100.0, 520.0], "OCR guess")],
+            ),
+        ],
+        tables: Vec::new(),
+    };
+
+    // Empty existing paragraph is filled and no duplicate is synthesized.
+    let mut page = SemPage {
+        index: 1,
+        size: [612 * m, 792 * m],
+        paragraphs: vec![analysis_paragraph(1, 600, "")],
+    };
+    let mut lines = vec![Vec::new()];
+    analyzed.apply_to_page(&mut page, &mut lines);
+    assert_eq!(page.paragraphs.len(), 2, "empty filled + uncovered OCR region");
+    assert_eq!(
+        page.paragraphs[0].text.translatable_text(),
+        "Filled by OCR"
+    );
+    assert_eq!(lines[0][0].text, "Filled by OCR");
+    assert_eq!(page.paragraphs[1].text.translatable_text(), "OCR guess");
+
+    // Reader text is never overwritten by OCR lines.
+    let mut page = SemPage {
+        index: 1,
+        size: [612 * m, 792 * m],
+        paragraphs: vec![analysis_paragraph(1, 600, "Reader text")],
+    };
+    let mut lines = vec![vec![analysis_source_line("Reader text", 610)]];
+    analyzed.apply_to_page(&mut page, &mut lines);
+    assert_eq!(page.paragraphs[0].text.translatable_text(), "Reader text");
+    assert_eq!(lines[0][0].text, "Reader text");
+    assert_eq!(page.paragraphs.len(), 2, "uncovered OCR region adds its block");
+    assert_eq!(page.paragraphs[1].text.translatable_text(), "OCR guess");
+}
