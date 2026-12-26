@@ -1092,6 +1092,11 @@ fn layout_analysis_maps_labels_tables_and_ocr_words() {
     assert_eq!(class_for_label("page-footer"), Some(SemClass::Footer));
     assert_eq!(class_for_label("ref_text"), Some(SemClass::Reference));
     assert_eq!(class_for_label("page_footnote"), Some(SemClass::Footnote));
+    assert_eq!(class_for_label("vertical_text"), Some(SemClass::Body));
+    assert_eq!(class_for_label("reference_content"), Some(SemClass::Reference));
+    assert_eq!(class_for_label("vision_footnote"), Some(SemClass::Footnote));
+    assert_eq!(class_for_label("display_formula"), Some(SemClass::Formula));
+    assert_eq!(class_for_label("inline_formula"), Some(SemClass::Formula));
 
     let grids = page.table_grids();
     assert_eq!(grids.len(), 1);

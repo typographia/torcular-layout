@@ -290,7 +290,7 @@ pub fn class_for_label(label: &str) -> Option<SemClass> {
     match label.as_str() {
         // Generic / PP-Structure / PubLayNet / DocLayNet / MinerU prose labels.
         "text" | "plain_text" | "paragraph" | "abstract" | "content" | "text_block"
-        | "text_level_0" => Some(SemClass::Body),
+        | "text_level_0" | "vertical_text" => Some(SemClass::Body),
         "title" | "doc_title" | "paragraph_title" | "heading" | "section_title"
         | "section_header" => Some(SemClass::Heading),
         "caption" | "figure_title" | "table_title" | "figure_caption" | "table_caption"
@@ -301,9 +301,12 @@ pub fn class_for_label(label: &str) -> Option<SemClass> {
         "footer" | "page_footer" | "number" | "page_number" | "aside_text" => {
             Some(SemClass::Footer)
         }
-        "footnote" | "page_footnote" => Some(SemClass::Footnote),
-        "reference" | "ref_text" | "reference_list" => Some(SemClass::Reference),
-        "equation" | "formula" | "formula_number" | "interline_equation" => Some(SemClass::Formula),
+        "footnote" | "page_footnote" | "vision_footnote" => Some(SemClass::Footnote),
+        "reference" | "ref_text" | "reference_list" | "reference_content" => {
+            Some(SemClass::Reference)
+        }
+        "equation" | "formula" | "formula_number" | "interline_equation"
+        | "display_formula" | "inline_formula" => Some(SemClass::Formula),
         "list" | "list_item" | "list_item_body" => Some(SemClass::ListItem),
         "code" | "algorithm" => Some(SemClass::Code),
         "figure" | "picture" | "image" | "chart" | "seal" | "header_image" | "footer_image" => {
